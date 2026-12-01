@@ -39,35 +39,19 @@ jobs:
   arm-qemu:
     # AArch64 交叉 + qemu-user 复刻本地 build-arm 流程（dev-log「ARM64 交叉」节）
     # LSan 在 qemu 下不可用（ptrace 语义），ASan 关泄漏检测
+    # 镜像钉 22.04：24.04 镜像 apt update 出现确定性 exit 100（提交 87dcb6f
+    # 诊断两连），22.04 的 apt 状态长期稳定
     name: AArch64 cross + qemu-user
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
 
       - name: Install toolchain
         run: |
-          set +e
-          {
-            lsb_release -a 2>/dev/null || cat /etc/os-release
-            echo '--- apt-get update ---'
-            apt-get update 2>&1 || sudo apt-get update 2>&1
-            echo "update exit=$?"
-            echo '--- install ---'
-            sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user-static 2>&1
-            echo "install exit=$?"
-            echo '--- policy ---'
-            apt-cache policy gcc-aarch64-linux-gnu qemu-user-static 2>&1
-          } > /tmp/apt.log 2>&1
-          rc=$?
-          {
-            echo "## apt diagnostics (auto-collected)"
-            echo '```'
-            tail -n 80 /tmp/apt.log
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          tail -n 80 /tmp/apt.log
-          grep -q 'install exit=0' /tmp/apt.log || exit 1
+          sudo apt-get update -o Acquire::Retries=5
+          sudo apt-get install -y -o Acquire::Retries=5 \
+              gcc-aarch64-linux-gnu qemu-user-static
 
       - name: Configure
         run: >
