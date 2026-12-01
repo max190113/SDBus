@@ -1,0 +1,21 @@
+# 构建目录：build/, build-arm/, build-mcu/, ...
+build*/
+
+# cmake 根目录残留
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+
+# 目标文件 / 归档
+*.o
+*.a
+*.so
+
+# python
+__pycache__/
+.mypy_cache/
+
+# 编辑器 / 系统
+*.swp
+*~
+.DS_Store

@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host:
+    # 宿主机主矩阵：默认 gcc（含 ASan/UBSan 各 target）+ TSan（clang 脚本）
+    # 注：ASan target 在高熵 ASLR 内核下需关地址随机化（dev-log K1）
+    name: x86-64 gcc (sanitizers + TSan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Test
+        working-directory: build
+        run: setarch "$(uname -m)" -R ctest --output-on-failure
+
+      # MCU 平台形态（宿主等价验证：plat_mcu 源被选入编译）
+      - name: MCU flavor (host-equivalent)
+        run: |
+          cmake -S . -B build-mcu -DSDBUS_PLAT=mcu
+          cmake --build build-mcu -j"$(nproc)"
+          cd build-mcu && setarch "$(uname -m)" -R ctest --output-on-failure
+
+  arm-qemu:
+    # AArch64 交叉 + qemu-user 复刻本地 build-arm 流程（dev-log「ARM64 交叉」节）
+    # LSan 在 qemu 下不可用（ptrace 语义），ASan 关泄漏检测
+    name: AArch64 cross + qemu-user
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user-static
+
+      - name: Configure
+        run: >
+          cmake -S . -B build-arm
+          -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-aarch64.cmake
+          -DSDBUS_PLAT=mcu
+
+      - name: Build
+        run: cmake --build build-arm -j"$(nproc)"
+
+      - name: Test (qemu, LSan off)
+        working-directory: build-arm
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: ctest --output-on-failure

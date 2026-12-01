@@ -1,0 +1,271 @@
+/* SDBus Core — 构建期：注册、布局计算、freeze（spec 02 §5.1/§9 前半）
+ * P0 freeze = 布局 + 名字表；池与 seq=0 初始版本发布随 P1 加入
+ * （freeze 尾部留有明确挂点）。 */
+#include "sdbus_internal.h"
+#include <string.h>
+
+/* ---- 工具 ---- */
+size_t sdbus_type_size(sdbus_type_t t)
+{
+    switch (t) {
+    case SDBUS_T_BOOL:
+        return 1;
+    case SDBUS_T_U16: case SDBUS_T_I16:
+        return 2;
+    case SDBUS_T_U32: case SDBUS_T_I32: case SDBUS_T_F32:
+        return 4;
+    case SDBUS_T_F64: case SDBUS_T_BLOB8:
+        return 8;
+    default:
+        return 0;   /* 非法类型 */
+    }
+}
+
+uint64_t sdbus_fnv1a64(const char* s, size_t len)
+{
+    uint64_t h = UINT64_C(0xcbf29ce484222325);
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint8_t)s[i];
+        h *= UINT64_C(0x100000001b3);
+    }
+    return h;
+}
+
+/* 合法性校验 handle：bus 活、域表在界内、magic 对（T8） */
+sdbus_status_t sdbus_domain_check_impl(sdbus_t* bus, sdbus_domain_t dom,
+                                 uint32_t need_state)
+{
+    if (!bus || bus->magic != SDBUS_BUS_MAGIC) return SDBUS_E_INVAL;
+    if (need_state && sdbus_a_load_acq32(&bus->state) != (uint32_t)need_state)
+        return (need_state == SDBUS_S_RUN) ? SDBUS_E_NOTRUN
+                                           : SDBUS_E_NOTBUILD;
+    if (!dom || dom < bus->domains ||
+        dom >= bus->domains + SDBUS_MAX_DOMAINS ||
+        dom->magic != SDBUS_DOMAIN_MAGIC)
+        return SDBUS_E_INVAL;
+    return SDBUS_OK;
+}
+
+/* 域对象位于 domains[] 槽位 → id 与下标隐含一致；T8 反例靠 magic + 界内 */
+sdbus_status_t sdbus_domain_check(sdbus_t* bus, sdbus_domain_t dom,
+                                  uint32_t need_state)
+{
+    return sdbus_domain_check_impl(bus, dom, need_state);
+}
+
+/* ---- BUILD 期注册（动态模式） ---- */
+sdbus_domain_t sdbus_register_domain(sdbus_t* bus,
+                                     const sdbus_domain_desc_t* desc)
+{
+#ifdef SDBUS_CFG_STATIC_SCHEMA
+    (void)bus; (void)desc;
+    return NULL;                        /* ENOTSUP 语义，spec 02 §13-3 */
+#else
+    if (!bus || bus->magic != SDBUS_BUS_MAGIC) return NULL;
+    if (sdbus_a_load_acq32(&bus->state) != SDBUS_S_BUILD) return NULL;
+    if (!desc || !desc->name) return NULL;
+
+    size_t len = strlen(desc->name);
+    if (len == 0 || len >= SDBUS_NAME_MAX) return NULL;
+
+    if (bus->n_domains >= SDBUS_MAX_DOMAINS) return NULL;   /* 配额满 */
+
+    sdbus_domain_t d = &bus->domains[bus->n_domains];
+    memset(d, 0, sizeof *d);
+    d->magic = SDBUS_DOMAIN_MAGIC;
+    memcpy(d->name, desc->name, len + 1);
+    d->id = (uint32_t)bus->n_domains;
+
+    sdbus_domain_t out = &bus->domains[bus->n_domains];
+    bus->n_domains++;
+    return out;
+#endif
+}
+
+sdbus_status_t sdbus_register_points(sdbus_t* bus, sdbus_domain_t dom,
+                                     const sdbus_point_desc_t* pts, size_t n)
+{
+#ifdef SDBUS_CFG_STATIC_SCHEMA
+    (void)bus; (void)dom; (void)pts; (void)n;
+    return SDBUS_E_NOTSUP;
+#else
+    sdbus_status_t rc = sdbus_domain_check_impl(bus, dom, SDBUS_S_BUILD);
+    if (rc) return rc;
+    if (dom->n_points) return SDBUS_E_INVAL;      /* 重复注册 */
+    if (!pts || n == 0) return SDBUS_E_INVAL;
+
+    /* 只追加一次：类型表即冻结底稿，freeze 期从 desc[] 整体拷贝定稿 */
+    sdbus_type_t* types = (sdbus_type_t*)sdbus_plat_alloc(n * sizeof *types, 0);
+    if (!types) return SDBUS_E_INVAL;
+
+    for (size_t i = 0; i < n; i++) {
+        if (!pts[i].name || !pts[i].name[0] ||
+            strlen(pts[i].name) >= SDBUS_NAME_MAX ||
+            pts[i].type >= SDBUS_T_COUNT ||
+            sdbus_type_size(pts[i].type) == 0) {
+            sdbus_plat_free(types);
+            return SDBUS_E_INVAL;
+        }
+        types[i] = pts[i].type;
+    }
+
+    /* 点名打包（P3 决策：保留点名供 gen_binding/可观测；运行期不加点级
+     * lookup，寻址仍走 index）：一整块 blob + 指针表，每点 strlen+1 字节，
+     * 不用定长数组浪费 MCU 内存 */
+    size_t total = 0;
+    for (size_t i = 0; i < n; i++) total += strlen(pts[i].name) + 1;
+    char* blob = (char*)sdbus_plat_alloc(total, 0);
+    const char** pn =
+        (const char**)sdbus_plat_alloc(n * sizeof *pn, 0);
+    if (!blob || !pn) {
+        sdbus_plat_free(types);
+        sdbus_plat_free(blob);
+        sdbus_plat_free(pn);
+        return SDBUS_E_INVAL;
+    }
+    size_t noff = 0;
+    for (size_t i = 0; i < n; i++) {
+        size_t l = strlen(pts[i].name) + 1;
+        memcpy(blob + noff, pts[i].name, l);
+        pn[i] = blob + noff;
+        noff += l;
+    }
+
+    dom->types      = types;
+    dom->names_blob = blob;
+    dom->pnames     = pn;
+    dom->n_points   = (uint32_t)n;
+    return SDBUS_OK;
+#endif
+}
+
+/* ---- freeze：布局计算（结果即 T19 golden 的运行期基准） ---- */
+static sdbus_status_t compute_layout(sdbus_t* bus)
+{
+    /* 稠密值区 + 旁挂 ts[]/quality[] 平行数组，域间顺序拼接；
+     * 对齐规则：每域值区按该域最大点对齐（点类型一致时退化为类型对齐），
+     * 掺杂类型域按 max(size) 对齐 — 与 spec 02 §3.1「一次性成型」一致；
+     * ts/quality 旁挂数组紧随其后 4/1 对齐。 */
+    size_t off = 0;
+    for (size_t i = 0; i < bus->n_domains; i++) {
+        sdbus_domain_t d = &bus->domains[i];
+        if (!d->n_points || !d->types) return SDBUS_E_INVAL; /* 空域 */
+
+        size_t align = 1, vsz = 0;
+        for (uint32_t p = 0; p < d->n_points; p++) {
+            size_t sz = sdbus_type_size(d->types[p]);
+            if (sz > align) align = sz;
+            vsz += sz;
+        }
+        off      = (off + align - 1) / align * align;
+        d->region.value_off  = off;
+        d->region.value_size = vsz;
+        off     += vsz;
+        off      = (off + 3) / 4 * 4;                 /* ts[] 4 对齐 */
+        d->region.ts_off      = off; off += (size_t)d->n_points * 4;
+        d->region.quality_off = off; off += (size_t)d->n_points * 1;
+        off      = (off + 7) / 8 * 8;                 /* 域间 8 对齐 */
+    }
+    bus->data_size = off;
+    return SDBUS_OK;
+}
+
+sdbus_status_t sdbus_freeze(sdbus_t* bus)
+{
+    if (!bus || bus->magic != SDBUS_BUS_MAGIC) return SDBUS_E_INVAL;
+    if (sdbus_a_load_acq32(&bus->state) == SDBUS_S_RUN)  return SDBUS_E_NOTBUILD;
+    if (sdbus_a_load_acq32(&bus->state) != SDBUS_S_BUILD) return SDBUS_E_INVAL;
+    if (bus->n_domains == 0) return SDBUS_E_INVAL;
+    if (bus->static_layout) return SDBUS_E_INVAL;/* 静态装配过：只可 freeze_static 重装 */
+
+    sdbus_status_t rc;
+    if ((rc = compute_layout(bus))) return rc;
+
+    if ((rc = sdbus_nametab_build(bus))) return rc;
+
+    /* 池：§7a 不释放，复用（重置等全部 pin 归零；布局变化才重建；
+     * 持快照跨 deactivate → drain 超时 E_BUSY，调用方 unref 后重试） */
+    if (bus->pool) rc = sdbus_pool_reset(bus);
+    else           rc = sdbus_pool_init(bus);
+    if (rc) return rc;
+
+    /* 建池/布局完成。RUN 发布 release：与读者 acquire 读建可见性链 ——
+     * 看到 RUN 即能安全读 domains 布局与已发布 front（内含池发布） */
+    sdbus_a_store_rel32(&bus->state, SDBUS_S_RUN);
+    return SDBUS_OK;
+}
+
+/* ---- 静态 schema 装配（spec 02 §13-3；gen_binding 布局表的运行期入口）
+ * 与动态 freeze 的差异：无 compute_layout / 无点名打包 / types 与
+ * pnames 零拷指向外部 const。校验口径 = 安全底线（按序、不重叠、不越
+ * data_size、点尺寸和 == value_size）；与动态结果的逐字段等价性不是
+ * 运行期契约——那是 T19 golden 的职责（生成器 bug 在构建期暴露，
+ * 而不是推迟到 BMS 现场）。 */
+sdbus_status_t sdbus_freeze_static(sdbus_t* bus, const sdbus_layout_t* lay)
+{
+    if (!bus || bus->magic != SDBUS_BUS_MAGIC) return SDBUS_E_INVAL;
+    if (sdbus_a_load_acq32(&bus->state) == SDBUS_S_RUN)  return SDBUS_E_NOTBUILD;
+    if (sdbus_a_load_acq32(&bus->state) != SDBUS_S_BUILD) return SDBUS_E_INVAL;
+    if (bus->n_domains && !bus->static_layout) return SDBUS_E_INVAL;
+                                              /* 动态注册过：静态/动态不混用 */
+    if (!lay || !lay->doms || lay->n_domains == 0 ||
+        lay->n_domains > SDBUS_MAX_DOMAINS) return SDBUS_E_INVAL;
+
+    /* 区间按序排列 → 相邻不交即全域不交，免 O(n²) 两两检测；
+     * prev_end = 前域 [value_off, quality_off+n_points) 尾部 */
+    size_t prev_end = 0;
+    for (uint32_t i = 0; i < lay->n_domains; i++) {
+        const sdbus_layout_dom_t* L = &lay->doms[i];
+        if (!L->name || !L->name[0] ||
+            strlen(L->name) >= SDBUS_NAME_MAX) return SDBUS_E_INVAL;
+        if (!L->types || !L->n_points) return SDBUS_E_INVAL;
+
+        /* 点尺寸和 == value_size：布局自洽硬约束（与 validate 同口径） */
+        size_t vsz = 0;
+        for (uint32_t p = 0; p < L->n_points; p++) {
+            if (sdbus_type_size(L->types[p]) == 0) return SDBUS_E_INVAL;
+            vsz += sdbus_type_size(L->types[p]);
+        }
+        if (vsz != L->value_size) return SDBUS_E_INVAL;
+
+        /* 三段自序 + 越界 + 溢出（无符号回绕检测） */
+        if (L->value_off < prev_end ||
+            L->ts_off < L->value_off + L->value_size ||
+            L->quality_off < L->ts_off + (size_t)L->n_points * 4)
+            return SDBUS_E_INVAL;
+        size_t end = L->quality_off + (size_t)L->n_points;
+        if (end < L->quality_off || end > lay->data_size) return SDBUS_E_INVAL;
+        prev_end = end;
+    }
+
+    /* 装配：域对象内容指向外部 const（除 name 内嵌拷贝），零构建期分配 */
+    for (uint32_t i = 0; i < lay->n_domains; i++) {
+        const sdbus_layout_dom_t* L = &lay->doms[i];
+        sdbus_domain_t d = &bus->domains[i];
+        memset(d, 0, sizeof *d);
+        d->magic = SDBUS_DOMAIN_MAGIC;
+        memcpy(d->name, L->name, strlen(L->name) + 1);
+        d->id       = i;
+        d->n_points = L->n_points;
+        d->types    = L->types;   /* 所有权在外部，destroy 按 static_layout 跳过 */
+        d->pnames   = L->pnames;  /* 同上；names_blob 保持 NULL */
+        d->region.value_off   = L->value_off;
+        d->region.value_size  = L->value_size;
+        d->region.ts_off      = L->ts_off;
+        d->region.quality_off = L->quality_off;
+    }
+    bus->n_domains     = lay->n_domains;
+    bus->data_size     = lay->data_size;
+    bus->static_layout = 1;
+
+    /* 名字表照建（一次性小开销；极致裁剪归 MCU 阶段 gc-sections 话题）。
+     * 池与 RUN 发布与动态 freeze 完全同路——读路径一致才有 T19 可比性 */
+    sdbus_status_t rc;
+    if ((rc = sdbus_nametab_build(bus))) return rc;
+    if (bus->pool) rc = sdbus_pool_reset(bus);
+    else           rc = sdbus_pool_init(bus);
+    if (rc) return rc;
+
+    sdbus_a_store_rel32(&bus->state, SDBUS_S_RUN);
+    return SDBUS_OK;
+}

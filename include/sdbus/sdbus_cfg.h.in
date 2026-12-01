@@ -1,0 +1,21 @@
+/* SDBus 编译期配置注入模板（spec 04 §6b）
+ * 由 CMake configure_file 生成 generated/sdbus/sdbus_cfg.h
+ * 静态 schema 模式的语义见 spec 02 §13-3。 */
+#ifndef SDBUS_CFG_H
+#define SDBUS_CFG_H
+
+/* 0 = 动态构建（默认）：register_* + freeze 现算布局/名字表
+ * 1 = 静态 schema：sdbus_freeze_static 装入 gen_binding 预计算布局 */
+#cmakedefine SDBUS_CFG_STATIC_SCHEMA 1
+
+#ifndef SDBUS_NAME_MAX
+#define SDBUS_NAME_MAX 32          /* 域名含 NUL 上限 */
+#endif
+#ifndef SDBUS_MAX_DOMAINS
+#define SDBUS_MAX_DOMAINS 64       /* 构建期配额（动态模式） */
+#endif
+#ifndef SDBUS_POOL_N
+#define SDBUS_POOL_N 4             /* 3+H 默认（spec 02 §5.1） */
+#endif
+
+#endif /* SDBUS_CFG_H */

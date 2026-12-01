@@ -1,0 +1,14 @@
+{
+  "schema": "demo",
+  "domains": [
+    { "name": "cellpack",
+      "points": [
+        { "name": "cell_volt", "type": "U16" },
+        { "name": "cell_temp", "type": "I16" },
+        { "name": "soc",       "type": "U16" } ] },
+    { "name": "power",
+      "points": [
+        { "name": "pack_p", "type": "F32" },
+        { "name": "pack_i", "type": "F32" } ] }
+  ]
+}

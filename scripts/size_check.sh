@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# SDBus 静态/动态配置代码体积对比（spec 02 §13-3 gc-sections 验证）
+#
+# 两个最小 demo（同为"写入 cellpack 三点并读回"），不同构建形态：
+#   dyn   ：register_domain/register_points + freeze（运行期现算布局）
+#   static：freeze_static + 生成访问器（gen_binding 预计算表）
+# 均以 -Os -ffunction-sections -fdata-sections -Wl,--gc-sections 裁剪，
+# 对比 text 段与关键布局/注册符号的存活情况。
+# 预期：static 版 compute_layout/register_* 主体被链接器 GC，text 更小。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+OUT=$(mktemp -d)
+trap 'rm -rf "$OUT"' EXIT
+CC=${CC:-gcc}
+GEN=build/generated/schema
+
+# 生成 schema（若尚未生成）
+[ -f "$GEN/demo_schema.c" ] || (cd build && cmake .. >/dev/null && make p4 >/dev/null 2>&1)
+
+# ---- 动态版：register + freeze ----
+cat > "$OUT/main_dyn.c" <<'EOF'
+#include <sdbus/sdbus.h>
+#include <stdio.h>
+int main(void)
+{
+    sdbus_t* b = sdbus_create(&(sdbus_config_t){ .pool_n = 4 });
+    sdbus_domain_desc_t dd = { .name = "cellpack" };
+    sdbus_point_desc_t pd[] = { { .name = "cell_volt", .type = SDBUS_T_U16 },
+                                { .name = "cell_temp", .type = SDBUS_T_I16 },
+                                { .name = "soc",       .type = SDBUS_T_U16 } };
+    sdbus_domain_t d = sdbus_register_domain(b, &dd);
+    sdbus_register_points(b, d, pd, 3);
+    sdbus_freeze(b);
+    return b ? 0 : 1;
+}
+EOF
+
+# ---- 静态版：freeze_static + 生成访问器 ----
+cat > "$OUT/main_static.c" <<'EOF'
+#include <sdbus/sdbus.h>
+#include "demo_schema.h"
+int main(void)
+{
+    sdbus_t* b = sdbus_create(&(sdbus_config_t){ .pool_n = 4 });
+    sdbus_freeze_static(b, &sdbus_schema_demo);
+    return b ? 0 : 1;
+}
+EOF
+
+COMMON="-Os -ffunction-sections -fdata-sections -Iinclude -Ibuild/generated \
+        -I$GEN -Isrc/core -Isrc/platform"
+
+SRC="src/core/instance.c src/core/builder.c src/core/nametab.c \
+     src/core/datalink.c src/core/reader.c src/core/observe.c \
+     src/platform/plat_default.c src/platform/plat_c11.c"
+
+$CC $COMMON -o "$OUT/dyn"    "$OUT/main_dyn.c"    $SRC -DSDBUS_CFG_STATIC_SCHEMA=0 -Wl,--gc-sections
+$CC $COMMON -o "$OUT/static" "$OUT/main_static.c" $SRC "$GEN/demo_schema.c" \
+     -DSDBUS_CFG_STATIC_SCHEMA=1 -Wl,--gc-sections
+
+echo "=== text 段体积（size 命令） ==="
+size "$OUT/dyn" "$OUT/static"
+
+echo
+echo "=== 关键符号存活（布局/注册代码是否被 GC） ==="
+for sym in sdbus_register_domain sdbus_freeze; do
+    printf '%-24s dyn=%s static=%s\n' "$sym" \
+        "$(nm "$OUT/dyn"    | grep -c " $sym\$" || true)" \
+        "$(nm "$OUT/static" | grep -c " $sym\$" || true)"
+done
+
+echo
+echo "=== text 段对比 ==="
+DT=$(size "$OUT/dyn"    | awk 'NR==2 {print $1}')
+ST=$(size "$OUT/static" | awk 'NR==2 {print $1}')
+DD=$(size "$OUT/dyn"    | awk 'NR==2 {print $2}')
+SD=$(size "$OUT/static" | awk 'NR==2 {print $2}')
+echo "dyn: text=$DT data=$DD   static: text=$ST data=$SD (差 $((ST - DT)) / $((SD - DD)))"
+
+cat <<'NOTE'
+解读（勿被小 demo 迷惑）：
+- 符号列 dyn=1/static=0 = register 族与 freeze(含 compute_layout) 被链接器
+  GC 成功 —— 死代码消除目标达成。
+- 小 demo 下 static 的 text/data 反而略大：schema 表（含指针 → .data.rel.ro）
+  + freeze_static 的安全底线校验代码就是差额来源。
+- 静态模式真实收益在 MCU：schema 表全 const 可落 flash（RAM 占用 0）、
+  构建期零 malloc、freeze O(1)；这些在该宿主机对比里体现不出来。
+NOTE

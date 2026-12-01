@@ -1,0 +1,195 @@
+/* SDBus Core — 只读查询与观测（spec 02 §6）
+ * 内省 API（F5）P0 即真实实现：gen_binding 的生成依据，T18 钉死。 */
+#include "sdbus_internal.h"
+#include <string.h>
+#include <stdio.h>
+
+const char* sdbus_domain_name(sdbus_t* bus, sdbus_domain_t dom)
+{
+    return (sdbus_domain_check_impl(bus, dom, 0) == SDBUS_OK) ? dom->name : NULL;
+}
+
+uint32_t sdbus_domain_points(sdbus_t* bus, sdbus_domain_t dom)
+{
+    return (sdbus_domain_check_impl(bus, dom, 0) == SDBUS_OK) ? dom->n_points : 0;
+}
+
+uint32_t sdbus_domain_count(sdbus_t* bus)
+{
+    return (bus && bus->magic == SDBUS_BUS_MAGIC &&
+            sdbus_a_load_acq32(&bus->state) != SDBUS_S_DEAD)
+            ? (uint32_t)bus->n_domains : 0;
+}
+
+sdbus_domain_t sdbus_domain_at(sdbus_t* bus, uint32_t i)
+{
+    if (!bus || bus->magic != SDBUS_BUS_MAGIC) return NULL;
+    if (i >= bus->n_domains) return NULL;
+    return &bus->domains[i];
+}
+
+sdbus_status_t sdbus_point_info(sdbus_t* bus, sdbus_domain_t dom,
+                                uint32_t index, sdbus_point_info_t* out)
+{
+    sdbus_status_t rc = sdbus_domain_check_impl(bus, dom, 0);
+    if (rc) return rc;
+    if (!out) return SDBUS_E_INVAL;
+    if (index >= dom->n_points) return SDBUS_E_RANGE;
+
+    /* 域内点偏移：稠密累加（布局规则与 compute_layout 同源，
+     * T18 断言两者一致） */
+    size_t off = 0;
+    for (uint32_t p = 0; p < index; p++)
+        off += sdbus_type_size(dom->types[p]);
+
+    out->name      = dom->pnames ? dom->pnames[index] : NULL;
+    out->type      = dom->types[index];
+    out->value_off = off;
+    return SDBUS_OK;
+}
+
+size_t sdbus_domain_value_size(sdbus_t* bus, sdbus_domain_t dom)
+{
+    return (sdbus_domain_check_impl(bus, dom, 0) == SDBUS_OK)
+               ? dom->region.value_size : 0;
+}
+
+size_t sdbus_domain_meta_size(sdbus_t* bus, sdbus_domain_t dom)
+{
+    if (sdbus_domain_check_impl(bus, dom, 0) != SDBUS_OK) return 0;
+    return (size_t)dom->n_points * sizeof(uint32_t)   /* ts[] */
+         + (size_t)dom->n_points * sizeof(uint8_t);   /* quality[] */
+}
+
+/* ---- 观测（P3） ---- */
+void sdbus_get_stats(sdbus_t* bus, sdbus_stats_t* out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    if (!bus || bus->magic != SDBUS_BUS_MAGIC) return;
+
+    sdbuf_t* f = bus->pool
+        ? (sdbuf_t*)sdbus_a_load_acq_ptr(&bus->front) : NULL;
+    if (f) out->front_seq = f->seq;
+    out->commits = bus->n_commits;
+    out->busy    = bus->n_busy;
+    out->retries = sdbus_a_load_rlx32(&bus->n_retries);
+
+    if (!bus->pool) return;         /* BUILD 态（未 freeze）：池未建 */
+
+    /* pinned / pinned_gap（spec 02 §5.6 RocksDB 吸收）：被 pin 的
+     * buffer 不会被选作 back 重写，seq 已冻结，直接读安全；
+     * gap 持续单调增长 = 忘 unref 的泄漏信号 */
+    int have_pin = 0; uint64_t min_pin = 0;
+    for (uint32_t i = 0; i < bus->pool_n_cfg; i++) {
+        sdbuf_t* p = bus->pool[i];
+        if (sdbus_a_load_acq32(&p->refcnt) > 0) {
+            out->pinned++;
+            if (!have_pin || p->seq < min_pin)
+                { min_pin = p->seq; have_pin = 1; }
+        }
+    }
+    if (have_pin) out->pinned_gap = out->front_seq - min_pin;
+
+    /* free：与 commit 候选判定同式（排除 front/back，§5.4 两排除） */
+    for (uint32_t i = 0; i < bus->pool_n_cfg; i++) {
+        sdbuf_t* p = bus->pool[i];
+        if (p != bus->back && p != f &&
+            sdbus_a_load_acq32(&p->refcnt) == 0)
+            out->free++;
+    }
+}
+
+/* iceoryx chunk-header 式分层自校验（spec 02 §5.6 吸收）：
+ * bus → 域表 → 布局 → 名字表 → 池，逐层核对，被踩坏能定位到层 */
+sdbus_status_t sdbus_validate(sdbus_t* bus)
+{
+    if (!bus || bus->magic != SDBUS_BUS_MAGIC) return SDBUS_E_INVAL;
+    uint32_t st = sdbus_a_load_acq32(&bus->state);
+    if (st > SDBUS_S_DEAD) return SDBUS_E_INVAL;
+
+    if (bus->n_domains == 0 || bus->n_domains > SDBUS_MAX_DOMAINS)
+        return SDBUS_E_INVAL;
+
+    for (size_t i = 0; i < bus->n_domains; i++) {
+        sdbus_domain_t d = &bus->domains[i];
+        if (d->magic != SDBUS_DOMAIN_MAGIC) return SDBUS_E_INVAL;
+        if (d->id != (uint32_t)i) return SDBUS_E_INVAL;
+        if (d->name[0] == '\0' || !memchr(d->name, 0, SDBUS_NAME_MAX))
+            return SDBUS_E_INVAL;                 /* 名空或无终结 */
+        if (!d->n_points || !d->types) return SDBUS_E_INVAL;
+
+        /* T18 不变量：点尺寸总和 == 布局求得的 value_size。
+         * 布局在 freeze 才定稿（register 仍可加点），BUILD 态跳过 */
+        size_t vsz = 0;
+        for (uint32_t p = 0; p < d->n_points; p++) {
+            if (sdbus_type_size(d->types[p]) == 0) return SDBUS_E_INVAL;
+            vsz += sdbus_type_size(d->types[p]);
+        }
+        if (st == SDBUS_S_RUN && d->region.value_size != vsz)
+            return SDBUS_E_INVAL;
+    }
+
+    if (st == SDBUS_S_RUN) {                       /* RUN 态才有完整面 */
+        if (!bus->names.slots ||
+            bus->names.n_used != (uint32_t)bus->n_domains)
+            return SDBUS_E_INVAL;
+        if (!bus->pool) return SDBUS_E_INVAL;
+        if (bus->pool_total != SDBUF_TOTAL(bus)) return SDBUS_E_INVAL;
+
+        sdbuf_t* f = (sdbuf_t*)sdbus_a_load_acq_ptr(&bus->front);
+        if (!f) return SDBUS_E_INVAL;
+        int front_in_pool = 0;
+        for (uint32_t i = 0; i < bus->pool_n_cfg; i++) {
+            if (bus->pool[i]->magic != SDBUS_BUF_MAGIC) return SDBUS_E_INVAL;
+            if (bus->pool[i] == f) front_in_pool = 1;
+        }
+        if (!front_in_pool) return SDBUS_E_INVAL;
+    }
+    return SDBUS_OK;
+}
+
+void sdbus_dump(sdbus_t* bus, FILE* fp)
+{
+    if (!fp) return;
+    if (!bus || bus->magic != SDBUS_BUS_MAGIC) {
+        fprintf(fp, "sdbus: <bad handle>\n");
+        return;
+    }
+    static const char* k_st[] = { "BUILD", "RUN", "DEAD" };
+    uint32_t s = sdbus_a_load_acq32(&bus->state);
+    fprintf(fp, "sdbus %p state=%s domains=%zu data_size=%zu pool_n=%u\n",
+            (void*)bus, k_st[s <= SDBUS_S_DEAD ? s : 2],
+            bus->n_domains, bus->data_size, bus->pool_n_cfg);
+
+    sdbus_stats_t st;
+    sdbus_get_stats(bus, &st);
+    fprintf(fp,
+        "  front_seq=%llu commits=%llu busy=%u retries=%u"
+        " pinned=%u free=%u pinned_gap=%llu\n",
+        (unsigned long long)st.front_seq,
+        (unsigned long long)st.commits, st.busy, st.retries,
+        st.pinned, st.free, (unsigned long long)st.pinned_gap);
+
+    if (bus->pool)
+        for (uint32_t i = 0; i < bus->pool_n_cfg; i++) {
+            sdbuf_t* p = bus->pool[i];
+            fprintf(fp,
+                "  buf[%u] magic=%08x refcnt=%u epoch=%u seq=%llu"
+                " valid_thru=%llu\n",
+                i, p->magic, sdbus_a_load_acq32(&p->refcnt),
+                sdbus_a_load_rlx32(&p->epoch),
+                (unsigned long long)p->seq,
+                (unsigned long long)p->valid_thru);
+        }
+
+    for (size_t i = 0; i < bus->n_domains; i++) {
+        sdbus_domain_t d = &bus->domains[i];
+        fprintf(fp,
+            "  dom[%zu] name=%s points=%u value_off=%zu value_size=%zu"
+            " ts_off=%zu quality_off=%zu\n",
+            i, d->name, d->n_points, d->region.value_off,
+            d->region.value_size, d->region.ts_off,
+            d->region.quality_off);
+    }
+}
