@@ -47,10 +47,27 @@ jobs:
 
       - name: Install toolchain
         run: |
-          for i in 1 2 3; do
-            sudo apt-get update && break || { echo "apt update retry $i"; sleep 10; }
-          done
-          sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user-static
+          set +e
+          {
+            lsb_release -a 2>/dev/null || cat /etc/os-release
+            echo '--- apt-get update ---'
+            apt-get update 2>&1 || sudo apt-get update 2>&1
+            echo "update exit=$?"
+            echo '--- install ---'
+            sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user-static 2>&1
+            echo "install exit=$?"
+            echo '--- policy ---'
+            apt-cache policy gcc-aarch64-linux-gnu qemu-user-static 2>&1
+          } > /tmp/apt.log 2>&1
+          rc=$?
+          {
+            echo "## apt diagnostics (auto-collected)"
+            echo '```'
+            tail -n 80 /tmp/apt.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          tail -n 80 /tmp/apt.log
+          grep -q 'install exit=0' /tmp/apt.log || exit 1
 
       - name: Configure
         run: >
