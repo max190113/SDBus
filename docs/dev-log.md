@@ -192,6 +192,17 @@ ARM 交叉 + qemu-user 跑 rtdb_proto 首跑即失败（reader 首校验读到
 - SDBUS_PLAT=mcu 形态编译进 ARM 二进制（plat_mcu 占位 + C11
   stdatomic 降级路径未触发，宿主等价验证结论补上真机交叉数据点）。
 
+### 开源改造（上 GitHub，2026-12-01）
+- CI（.github/workflows/ci.yml）双 job：x86-64 gcc（ASan/UBSan target 走
+  setarch -R + TSan 脚本 + 宿主等价 mcu 形态）、AArch64 交叉 + qemu-user
+  （复刻 build-arm 流程，含 LSan-off 环境）——全部是本地已验证流程的
+  原样复刻，无新验证欠账。注意 runner gcc 版本（13+）与本地 gcc-9 不同，
+  新告警只有非致命风险（无 -Werror）。
+- README.md 重写为英文（新增 toolchain/flavor 表、语言互链）；中文版
+  原样迁到 README.zh-CN.md；spec/dev-log 保持中文（英文版已标注）。
+- LICENSE=MIT（"The SDBus Authors"）；.gitignore 补 build*/。
+- git init（main）首提交 703f423，40 文件，构建产物零混入。
+
 ---
 
 *P0–P4 + RTDB fork 原型完成（ctest 10/10：p0/p1/p2/p2_tsan/p3/p4/

@@ -1,5 +1,7 @@
 # SDBus
 
+[![CI](https://github.com/max190113/SDBus/actions/workflows/ci.yml/badge.svg)](https://github.com/max190113/SDBus/actions/workflows/ci.yml)
+
 [English](README.md)
 
 面向 BMS/储能的**轻量快照域数据总线**：单写多读、无锁、零拷贝读。

@@ -1,5 +1,7 @@
 # SDBus
 
+[![CI](https://github.com/max190113/SDBus/actions/workflows/ci.yml/badge.svg)](https://github.com/max190113/SDBus/actions/workflows/ci.yml)
+
 [中文说明 (Chinese)](README.zh-CN.md)
 
 A lightweight **snapshot-domain data bus** for BMS / energy-storage systems:
