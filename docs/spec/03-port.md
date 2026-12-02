@@ -56,16 +56,26 @@ SDB_WEAK sdb_rcu_ctx_t* sdb_plat_rcu_register(void);               /* O2 默认=
 | Linux x86-64 | C11 stdatomic，O1 降级 acquire/release | O2 关、O3 自适应、O5 开、O7 关 |
 | Linux ARM64 | C11（映射 ldar/stlr） | 同上 |
 | RTOS（Zephyr/FreeRTOS） | k_cycle_get / hw timer | 全关 |
-| 裸机单核 MCU | `SDBUS_PORT_SINGLE_CORE`：原子=普通变量 + 编译器屏障 | 全关 |
+| 裸机单核 MCU | `SDBUS_PORT_SINGLE_CORE`：原子=volatile + 编译器屏障，RMW 关中断（Cortex-M PRIMASK）；O5=静态 arena（ISR 安全）；O4=SysTick + 64 位毫秒计数（两个 32 位字） | 全关 |
 
 ## 5. 单核开关的风险控制
 
 O1 的单核形态是收益最大的优化（原子全部消失），但**多核下误用 = 数据损坏**，
 无法仅靠编译期保证。约定：
 
-- `sdbus_config_t.single_core` 由**使用方显式声明**（不自动探测）；
-- 声明后 sdbus_validate() 打印显著警告一条 + 文档红字；
-- Linux CI 提供多核构建组合专门回归，防「图省事全平台开单核」。
+- 由**使用方显式声明**（不自动探测）：构建期 `-DSDBUS_PLAT=mcu` →
+  `SDBUS_PORT_SINGLE_CORE=1`。（原拟 `sdbus_config_t.single_core` 运行期
+  字段 + validate 警告：已改为编译期——原子层是 inline 头，运行期字段
+  无法切换实现，且 spec 03 §1 本就要求编译期选择、不做运行时探测。）
+- `mcu` 形态不注册多线程/多进程用例（p2/p2_tsan/rtdb_*）；Linux CI 的
+  c11 x86-64 + AArch64（qemu-user）两条线专门回归多核，防「图省事全平台开单核」。
+- 单核上真实的并发是 **ISR 抢占线程态**：RMW 必须关中断（线程态与 ISR
+  读者同时 pin 同一 refcnt）；且 snapshot_ref/unref 在读路径分配/释放
+  句柄，故 MCU 分配器同样必须 ISR 安全（P5 实测踩出，见 dev-log K12）。
+  `tests/mcu/test_mcu_isr.c` 在 qemu Cortex-M3 上以 SysTick 读者验证。
+- SysTick 的硬件周期仍为 1 ms，软件时间以高低两个 32 位字累计，低字进位
+  时递增高字，避免约 49.7 天后时间倒退。`tests/unit/test_mcu_clock.c`
+  覆盖进位与挂起 tick 边界的纯算术；真实中断延迟仍需目标板测量。
 
 ## 6. 实施排期
 

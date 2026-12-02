@@ -21,7 +21,8 @@ SDBus/
 │       ├── sdbus_plat.h         #   port 契约：原子/屏障/拷贝/ts 源/分配钩子
 │       ├── plat_default.c       #   correct-but-slow 默认实现（weak 覆盖位）
 │       ├── plat_c11.c           #   C11 stdatomic（Linux x86-64 / ARM64）
-│       └── plat_mcu.c           #   单核降级：原子=普通变量+编译器屏障
+│       ├── sdbus_atomic.h       #   原子窄接口：C11 / SDBUS_PORT_SINGLE_CORE 两形态
+│       └── plat_mcu.c           #   单核 port：静态 arena（ISR 安全）+ SysTick 时钟
 ├── tests/
 │   ├── unit/                    #   T7 T8 T9 T15 T18（无并发依赖）
 │   ├── concurrency/             #   T1~T6 T10 T16 T17（TSan/ASan/UBSan CI）

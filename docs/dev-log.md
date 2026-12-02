@@ -166,7 +166,7 @@ crash 泄的是容量不是正确性，destroy 契约（无人持有）由调用
 - gen_binding YAML 路径实测：PyYAML 可用时 .yaml 输入产物与
   JSON 版**逐字节一致**（diff 验证），非"应该兼容"。
 - `SDBUS_PLAT=mcu` host 等价构建：整库零警告、ctest 10/10
-  （注：plat_mcu.c 目前是占位单元，原子层仍走 C11 stdatomic；
+  （注【已过时，见 K12】：当时 plat_mcu.c 是占位单元，原子层仍走 C11 stdatomic；
   真正交叉验证需 `sudo apt install qemu-user
   gcc-aarch64-linux-gnu` 后 `CC=aarch64-linux-gnu-gcc
   cmake -DSDBUS_PLAT=mcu` + qemu-aarch64 跑 ctest，本机无工具链
@@ -191,6 +191,8 @@ ARM 交叉 + qemu-user 跑 rtdb_proto 首跑即失败（reader 首校验读到
   不工作，qemu 下 ptrace 语义）下 ctest **10/10 ×4 连跑**。
 - SDBUS_PLAT=mcu 形态编译进 ARM 二进制（plat_mcu 占位 + C11
   stdatomic 降级路径未触发，宿主等价验证结论补上真机交叉数据点）。
+  【更正，见 K12】mcu 真正实现为单核 port 后，"mcu + 多线程 p2 跑在
+  多核 ARM64 上"是数据竞争而非验证；AArch64 job 已改回 c11 形态。
 
 ### 开源改造（上 GitHub，2026-12-01）
 - CI（.github/workflows/ci.yml）双 job：x86-64 gcc（ASan/UBSan target 走
@@ -203,6 +205,36 @@ ARM 交叉 + qemu-user 跑 rtdb_proto 首跑即失败（reader 首校验读到
 - LICENSE=MIT（"The SDBus Authors"）；.gitignore 补 build*/。
 - git init（main）首提交 703f423，40 文件，构建产物零混入。
 
+### K12（MCU 单核 port + qemu Cortex-M3）. 读路径分配器的 ISR 重入
+- 实现：`sdbus_atomic.h` 增 `SDBUS_PORT_SINGLE_CORE` 分支（volatile +
+  编译器屏障；RMW 关中断，Cortex-M 走 PRIMASK）；`plat_mcu.c` 静态
+  first-fit arena（`SDBUS_MCU_ARENA_SIZE`，默认 32 KiB）+ SysTick
+  1 kHz 时钟（PENDSTSET 修正跨 tick 读数）。BSP `ports/mps2-an385/`，
+  `cmake/toolchain-cortex-m3.cmake`：arm-none-eabi-gcc + rdimon
+  semihosting，ctest 经 qemu-system-arm 直跑。
+- 新用例 `mcu_isr`：主循环写+读，SysTick ISR 读者抢占并跨 7 tick 长持
+  快照。**首版约 10% 失败**（snapshot_read 返 E_INVAL）。根因：
+  snapshot_ref/unref 在读路径分配/释放句柄，arena 非可重入，ISR 在
+  线程态 alloc 中途抢占 → 空闲链被踩。修法：alloc/free 进临界区（关中断
+  时长 ∝ 块数，可接受；高要求场景用户覆盖 weak 钩子换池分配器）。修后
+  空闲 60 轮 + 满核负载 40 轮全绿；去掉 commit 候选扫描的 refcnt 检查的
+  变异体能被它打红。教训：**"单核无并发"是错觉——ISR 就是并发者，
+  而且读路径上的每个依赖（含分配器）都在它的射程内**。
+- 顺带：arm-none-eabi 上 `uint32_t` 是 `long`，dump 的 `%u` 告警 →
+  PRIu32；`-nostartfiles` 不开 gc-sections 时缺 `_fini`，startup 补空桩；
+  `pool_drain` 依赖时钟前进，MCU 时钟不能是常数桩。
+- 矩阵：c11 10 项（x86-64 / AArch64 qemu-user）；mcu 宿主等价 6 项
+  单线程子集；Cortex-M3 qemu 7 项（含 mcu_isr）。体积：libsdbus.a
+  text 9.8 KB（-O2，cortex-m3）。
+
+### K13（MCU 长时间运行）. SysTick 毫秒计数不得 49.7 天回绕
+- 原 32 位毫秒计数会在约 49.7 天归零，使 `now_us` 倒退。改为高低两个
+  32 位字累计，并在采样时验证前后读数一致；挂起 tick 的补偿也按 64 位
+  时间处理。
+- `mcu_clock` 单测覆盖低字进位、挂起 tick 周期中点前后及进位时的时间
+  换算；C11 非 RTDB 回归 10/10、mcu 宿主 8/8、Cortex-M3 QEMU 8/8。
+  QEMU 不模拟 49.7 天长跑，也不能给出真实芯片的最坏关中断时间。
+
 ---
 
 *P0–P4 + RTDB fork 原型完成（ctest 10/10：p0/p1/p2/p2_tsan/p3/p4/
@@ -210,5 +242,7 @@ p4s/example/rtdb_proto/rtdb_crash）。诚实清单收口：spec 02 §13-1
 手术点 a/b（指针绝对性 / 对端崩溃）、YAML 路径字节级验证、MCU
 构建形态 host 等价验证、README。ARM64 交叉 + qemu-user 验证完成
 （10/10 ×4，含 fork 竞态修复 K11）；交叉入口：
-`cmake -S . -B build-arm -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-aarch64.cmake -DSDBUS_PLAT=mcu`。
+`cmake -S . -B build-arm -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-aarch64.cmake`。
+MCU 单核 port + Cortex-M3 qemu-system-arm 完成（K12）：
+`cmake -S . -B build-cm3 -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-cortex-m3.cmake`。
 RTDB 产品化（shm_open 挂接、布局协商、crash 恢复协议）属下游。*

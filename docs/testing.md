@@ -14,15 +14,43 @@ cmake -B build && cmake --build build      # C11, -Wall -Wextra -Wpedantic
 cd build && setarch $(uname -m) -R ctest --output-on-failure
 ```
 
-测试矩阵（6 项）：
+测试矩阵（c11 port 12 项）：
 
 | 用例 | 内容 | Sanitizer |
 |---|---|---|
 | p0 / p1 | 构建期契约 / 单线程数据面 | ASan + UBSan |
+| create_alloc_fail | create() 两阶段分配失败及销毁清理 | ASan + UBSan |
+| mcu_clock | SysTick 32 位毫秒计数回绕及挂起 tick 换算 | ASan + UBSan |
 | p2 | 并发协议（4 读者 + 1 写者等） | ASan + UBSan |
 | p2_tsan | 同 p2 源码，TSan 复验 | TSan（clang，见下） |
 | p3 | 观测接口（stats/validate/dump/点名） | ASan + UBSan（含 LSan） |
+| p4 / p4s | 静态 schema golden / 静态配置整库编译 | ASan + UBSan |
 | example | 单进程裸用示例 | 无 |
+| rtdb_proto / rtdb_crash | fork 跨进程原型 / 对端崩溃契约 | 无 |
+
+`-DSDBUS_PLAT=mcu`（单核 port）只注册单线程子集 p0/p1/create_alloc_fail/p3/p4/p4s/mcu_clock/example
+——单核原子形态在多核宿主上跑多线程用例 = 数据竞争，不是有效测试。
+
+## MCU 单核 port：Cortex-M3 裸机 + qemu-system-arm
+
+依赖：`sudo apt install gcc-arm-none-eabi libnewlib-arm-none-eabi qemu-system-arm`
+
+```sh
+cmake -S . -B build-cm3 -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-cortex-m3.cmake
+cmake --build build-cm3 -j && ctest --test-dir build-cm3 --output-on-failure
+```
+
+- 板子：`mps2-an385`（Cortex-M3，25 MHz），BSP 在 `ports/mps2-an385/`；
+  stdio 与退出码走 semihosting（newlib rdimon），ctest 经
+  `CMAKE_CROSSCOMPILING_EMULATOR` 直接调 qemu，`main` 返回非 0 /
+  HardFault → qemu 非 0 退出。
+- 用例：单线程子集 + `mcu_isr`（主循环写+读 vs SysTick ISR 读者跨 tick
+  长持快照，金丝雀/单调/pins 归零）。不跑 sanitizer（裸机无运行时）。
+- `mcu_clock` 覆盖 32 位低字进位、挂起 tick 的周期中点边界及进位时换算；
+  QEMU 回归集成后的 Cortex-M 路径，但不会等待真实 49.7 天回绕，也不测
+  实际芯片的最坏中断延迟。后者需要目标板和逻辑分析仪/硬件计时。
+- 单跑某个用例：
+  `qemu-system-arm -M mps2-an385 -display none -monitor none -serial none -semihosting-config enable=on,target=native -kernel build-cm3/mcu_isr`
 
 ## ⚠️ 本机必读：ASan/LSan × 高熵 ASLR 会挂死刷屏
 

@@ -3,6 +3,7 @@
 #include "sdbus_internal.h"
 #include <string.h>
 #include <stdio.h>
+#include <inttypes.h>
 
 const char* sdbus_domain_name(sdbus_t* bus, sdbus_domain_t dom)
 {
@@ -158,15 +159,15 @@ void sdbus_dump(sdbus_t* bus, FILE* fp)
     }
     static const char* k_st[] = { "BUILD", "RUN", "DEAD" };
     uint32_t s = sdbus_a_load_acq32(&bus->state);
-    fprintf(fp, "sdbus %p state=%s domains=%zu data_size=%zu pool_n=%u\n",
+    fprintf(fp, "sdbus %p state=%s domains=%zu data_size=%zu pool_n=%" PRIu32 "\n",
             (void*)bus, k_st[s <= SDBUS_S_DEAD ? s : 2],
             bus->n_domains, bus->data_size, bus->pool_n_cfg);
 
     sdbus_stats_t st;
     sdbus_get_stats(bus, &st);
     fprintf(fp,
-        "  front_seq=%llu commits=%llu busy=%u retries=%u"
-        " pinned=%u free=%u pinned_gap=%llu\n",
+        "  front_seq=%llu commits=%llu busy=%" PRIu32 " retries=%" PRIu32
+        " pinned=%" PRIu32 " free=%" PRIu32 " pinned_gap=%llu\n",
         (unsigned long long)st.front_seq,
         (unsigned long long)st.commits, st.busy, st.retries,
         st.pinned, st.free, (unsigned long long)st.pinned_gap);
@@ -175,7 +176,8 @@ void sdbus_dump(sdbus_t* bus, FILE* fp)
         for (uint32_t i = 0; i < bus->pool_n_cfg; i++) {
             sdbuf_t* p = bus->pool[i];
             fprintf(fp,
-                "  buf[%u] magic=%08x refcnt=%u epoch=%u seq=%llu"
+                "  buf[%" PRIu32 "] magic=%08" PRIx32 " refcnt=%" PRIu32
+                " epoch=%" PRIu32 " seq=%llu"
                 " valid_thru=%llu\n",
                 i, p->magic, sdbus_a_load_acq32(&p->refcnt),
                 sdbus_a_load_rlx32(&p->epoch),
@@ -186,7 +188,7 @@ void sdbus_dump(sdbus_t* bus, FILE* fp)
     for (size_t i = 0; i < bus->n_domains; i++) {
         sdbus_domain_t d = &bus->domains[i];
         fprintf(fp,
-            "  dom[%zu] name=%s points=%u value_off=%zu value_size=%zu"
+            "  dom[%zu] name=%s points=%" PRIu32 " value_off=%zu value_size=%zu"
             " ts_off=%zu quality_off=%zu\n",
             i, d->name, d->n_points, d->region.value_off,
             d->region.value_size, d->region.ts_off,
