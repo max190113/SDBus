@@ -103,6 +103,33 @@ scripts/run_tsan.sh . build
 代码的体积）——真实收益在 MCU：schema 表落 flash、构建期零 malloc、
 freeze O(1)。解读已内置于脚本输出。
 
+## Linux C11 性能基准（非 CI）
+
+Release 构建并启用独立基准目标：
+
+```sh
+cmake -S . -B build-perf -DCMAKE_BUILD_TYPE=Release \
+  -DSDBUS_PLAT=c11 -DSDBUS_BUILD_BENCHMARKS=ON
+cmake --build build-perf --target linux_perf -j
+```
+
+选择本机允许的 CPU ID；不同物理核上固定线程可减少迁核噪声。每个 case
+先预热 300 ms，再测 2 s；读路径每 4093 次操作、写路径每 127 次
+操作采一个延迟样本，兼顾低采样开销与写路径 P99 的样本量。命令：
+
+```sh
+./build-perf/linux_perf read 2
+./build-perf/linux_perf full 2
+./build-perf/linux_perf sparse 2
+./build-perf/linux_perf concurrent 2 4 6 8 10
+```
+
+工作负载有 20 个域、每域 32 个 U32 点。`full` 每帧写 20 个域，
+`sparse` 每帧写 2/20 域（10%）；并发 case 是一个写者加四个独立读者。
+输出吞吐、成功 commit 的 E_BUSY 比例及抽样 P50/P99 纳秒值；写延迟样本只
+统计成功 commit。延迟是端到端 `read` 或 `write_frame + commit` API 路径，
+仅代表运行机器与配置，不视为跨机器性能保证；此微基准不测 MCU 中断时延。
+
 ## 调试技巧（配合 ASan）
 
 ```sh

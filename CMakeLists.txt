@@ -8,6 +8,7 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 # 默认动态构建；静态 schema 模式由构建方在命令行注入:
 #   cmake -DSDBUS_CFG_STATIC_SCHEMA=1 ...
 set(SDBUS_CFG_STATIC_SCHEMA "0" CACHE STRING "0=runtime build, 1=gen_binding layout")
+option(SDBUS_BUILD_BENCHMARKS "Build standalone Linux performance benchmarks" OFF)
 configure_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/include/sdbus/sdbus_cfg.h.in
     ${CMAKE_CURRENT_BINARY_DIR}/generated/sdbus/sdbus_cfg.h
@@ -199,4 +200,12 @@ endif()
 add_test(NAME example COMMAND sdbus_example)
 if (SDBUS_BAREMETAL)
     set_tests_properties(example PROPERTIES TIMEOUT 60)
+endif()
+
+if (SDBUS_BUILD_BENCHMARKS)
+    if (SDBUS_BAREMETAL OR NOT SDBUS_PLAT STREQUAL "c11")
+        message(FATAL_ERROR "SDBUS_BUILD_BENCHMARKS requires a host c11 build")
+    endif()
+    add_executable(linux_perf tests/bench/linux_perf.c)
+    target_link_libraries(linux_perf PRIVATE sdbus Threads::Threads)
 endif()
