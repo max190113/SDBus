@@ -35,6 +35,8 @@ static struct worker writer;
 static struct worker readers[READERS];
 static unsigned reader_count;
 static unsigned dirty_domains;
+static sdbus_status_t (*write_domain)(sdbus_t*, sdbus_domain_t,
+                                       const sdbus_wr_ent_t*, size_t);
 static uint64_t start_ns;
 static uint64_t warm_end_ns;
 static uint64_t stop_ns;
@@ -134,8 +136,8 @@ static void write_loop(void)
     while (now_ns() < warm_end_ns) {
         for (unsigned j = 0; j < BATCH; ++j) {
             for (unsigned d = 0; d < dirty_domains; ++d)
-                check(sdbus_write_frame(bus, domains[d], frame, POINTS) == SDBUS_OK,
-                      "warmup sdbus_write_frame");
+                check(write_domain(bus, domains[d], frame, POINTS) == SDBUS_OK,
+                      "warmup domain write");
             sdbus_status_t rc = sdbus_commit(bus);
             check(rc == SDBUS_OK || (rc == SDBUS_E_BUSY && reader_count != 0),
                   "warmup sdbus_commit");
@@ -151,9 +153,9 @@ static void write_loop(void)
             uint64_t before =
                 (attempts % WRITE_SAMPLE_EVERY == 0) ? now_ns() : 0;
             for (unsigned d = first; d < first + dirty_domains; ++d)
-                check(sdbus_write_frame(bus, domains[d % DOMAINS], frame, POINTS)
+                check(write_domain(bus, domains[d % DOMAINS], frame, POINTS)
                           == SDBUS_OK,
-                      "sdbus_write_frame");
+                      "domain write");
             sdbus_status_t rc = sdbus_commit(bus);
             if (rc == SDBUS_OK) {
                 if (before) record_latency(&writer, before);
@@ -200,15 +202,21 @@ static int parse_cpu(const char *text)
 int main(int argc, char **argv)
 {
     check(argc >= 3,
-          "usage: linux_perf read|full|sparse CPU | concurrent WRITER_CPU READER_CPU...");
+          "usage: linux_perf read|full|sparse|full-replace|sparse-replace CPU"
+          " | concurrent WRITER_CPU READER_CPU...");
     int read_only = strcmp(argv[1], "read") == 0;
     int concurrent = strcmp(argv[1], "concurrent") == 0;
-    int full = strcmp(argv[1], "full") == 0;
-    check(read_only || concurrent || full || strcmp(argv[1], "sparse") == 0,
+    int full_replace = strcmp(argv[1], "full-replace") == 0;
+    int sparse_replace = strcmp(argv[1], "sparse-replace") == 0;
+    int full = strcmp(argv[1], "full") == 0 || full_replace;
+    check(read_only || concurrent || full || sparse_replace ||
+              strcmp(argv[1], "sparse") == 0,
           "unknown workload");
     check(argc == (concurrent ? 2 + READERS + 1 : 3), "wrong CPU argument count");
     reader_count = concurrent ? READERS : 0;
     dirty_domains = full ? DOMAINS : 2;
+    write_domain = full_replace || sparse_replace ? sdbus_replace_domain
+                                                  : sdbus_write_frame;
     writer.cpu = parse_cpu(argv[2]);
     for (unsigned i = 0; i < reader_count; ++i)
         readers[i].cpu = parse_cpu(argv[3 + i]);

@@ -94,8 +94,9 @@ void              sdbus_snapshot_unref(sdbus_snapshot_t*);
 
 ## 7. 写路径
 
-- 写入单位：**域 + batch**（`write_frame(bus, domain, entries[], n)`，n=1 即单点，
-  不设独立单点 API）。
+- 写入单位：**域 + batch**。`write_frame(bus, domain, entries[], n)` 局部更新，
+  n=1 即单点；`replace_domain` 按索引顺序提供全部测点，不读取旧底版。
+  两者均在写入前校验完整批次。同一拍按调用顺序合并，直到成功 commit 才可见。
 - 状态写为覆盖语义、fire-and-forget，无确认无等待（保证写延迟不变量）。
 - 可选事件通道（不丢事件语义、有界队列、满策略由调用方选择）为可选模块，
   且**不得**让阻塞策略作用于状态写路径。

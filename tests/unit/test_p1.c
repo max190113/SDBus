@@ -208,8 +208,52 @@ static void t_pool(void)
     sdbus_destroy(b);
 }
 
-/* 旧切片标记：写者未更新的域沿用旧值，stale=1，last_update_ts 保持原更新时刻；
- * commit E_BUSY 期间写入的数据随下次成功 commit 发布，时间取实际发布时刻 */
+static void t_fusion_writes(void)
+{
+    sdbus_t* b = build(4);
+    CHECK(b != NULL, "build fusion instance");
+    if (!b) return;
+    sdbus_domain_t cell = sdbus_lookup_domain(b, "cellpack");
+    uint16_t values[3];
+    uint32_t ts[3];
+    uint8_t quality[3];
+    sdbus_read_req_t req = { .value_buf = values, .value_cap = sizeof values,
+                            .ts_buf = ts, .quality_buf = quality };
+    sdbus_read_meta_t meta;
+    sdbus_wr_ent_t frame[] = {
+        { .index = 0, .type = SDBUS_T_U16, .val.u16 = 10, .ts = 2, .quality = 5 },
+        { .index = 1, .type = SDBUS_T_I16, .val.i16 = 20, .ts = 3, .quality = 6 },
+        { .index = 2, .type = SDBUS_T_U16, .val.u16 = 30, .ts = 4, .quality = 7 },
+    };
+    CHECK(wr_u16(b, cell, 0, 7) == SDBUS_OK, "first patch");
+    CHECK(wr_u16(b, cell, 2, 9) == SDBUS_OK, "second patch");
+    sdbus_wr_ent_t bad[] = { frame[0], frame[1] };
+    bad[1].type = SDBUS_T_U16;
+    CHECK(sdbus_write_frame(b, cell, bad, 2) == SDBUS_E_INVAL,
+          "reject entire malformed patch");
+    CHECK(sdbus_commit(b) == SDBUS_OK &&
+          sdbus_read(b, cell, &req, &meta) == SDBUS_OK &&
+          values[0] == 7 && values[2] == 9, "fuse patches without rejected data");
+
+    CHECK(wr_u16(b, cell, 0, 8) == SDBUS_OK, "patch before replace");
+    CHECK(sdbus_replace_domain(b, cell, frame, 2) == SDBUS_E_INVAL,
+          "reject incomplete replacement");
+    CHECK(sdbus_replace_domain(b, cell, frame, 3) == SDBUS_OK, "replace");
+    CHECK(wr_u16(b, cell, 0, 11) == SDBUS_OK, "patch after replace");
+    CHECK(sdbus_commit(b) == SDBUS_OK &&
+          sdbus_read(b, cell, &req, &meta) == SDBUS_OK &&
+          values[0] == 11 && values[1] == 20 && values[2] == 30,
+          "replace supersedes earlier patch; later patch preserves full base");
+
+    CHECK(sdbus_write_frame(b, cell, frame, 0) == SDBUS_OK, "empty patch");
+    CHECK(sdbus_commit(b) == SDBUS_OK &&
+          sdbus_read(b, cell, &req, &meta) == SDBUS_OK &&
+          meta.stale && meta.last_dirty == 2 && values[2] == 30 &&
+          ts[2] == 4 && quality[2] == 7, "unchanged domain carries all metadata");
+    sdbus_destroy(b);
+}
+
+/* 旧切片标记也涵盖 E_BUSY 后重试的发布。 */
 static void t_stale_slice(void)
 {
     sdbus_t* b = build(3);
@@ -246,11 +290,14 @@ static void t_stale_slice(void)
           "failed commit keeps old slice");
     CHECK(sdbus_now(b) >= m.commit_ts, "snapshot age computable");
 
+    e.index = 1;
+    e.val.f32 = 4.5f;
+    CHECK(sdbus_write_frame(b, pwr, &e, 1) == SDBUS_OK, "fuse after E_BUSY");
     sdbus_snapshot_unref(s1);
     sdbus_snapshot_unref(s2);
     CHECK(sdbus_commit(b) == SDBUS_OK, "retry commit");
     CHECK(sdbus_read(b, pwr, &rp, &m) == SDBUS_OK, "r pwr c2");
-    CHECK(pv[0] == 2.5f && m.seq == 2 && m.stale == 0 &&
+    CHECK(pv[0] == 2.5f && pv[1] == 4.5f && m.seq == 2 && m.stale == 0 &&
           m.last_update_ts == m.commit_ts, "deferred data published fresh");
     CHECK(sdbus_read(b, cell, &rc_, &m) == SDBUS_OK, "r cell c2");
     CHECK(cv[0] == 7 && m.stale == 1 && m.last_dirty == 1 &&
@@ -266,6 +313,7 @@ int main(void)
     t13_sparse();
     t15_types();
     t_pool();
+    t_fusion_writes();
     t_stale_slice();
     if (g_fail) { printf("%d FAILURES\n", g_fail); return 1; }
     printf("P1 tests: all passed\n");

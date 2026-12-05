@@ -103,7 +103,7 @@ struct sdbus_s {
     sdbus_a_ptr        front;           /* 当前已发布版本（原子） */
     sdbuf_t*           back;            /* 在写版本（宿主私有） */
     uint64_t           seq_gen;
-    uint64_t           last_dirty[SDBUS_MAX_DOMAINS]; /* 每域最后写入的提交序号 */
+    uint64_t           last_dirty[SDBUS_MAX_DOMAINS]; /* 每域最后成功发布更新的序号 */
     uint64_t           dirty_ts[SDBUS_MAX_DOMAINS];   /* 每域最后发布更新的 commit_ts */
     uint8_t            dirty[SDBUS_MAX_DOMAINS];      /* 本拍已写，一域一字节 */
     /* —— 观测计数（P3）—— n_retries 读者线程累计须原子，其余宿主私有 */

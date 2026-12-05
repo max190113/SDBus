@@ -4,7 +4,7 @@
  * 进程内被动原语库：无线程、无节奏、无 IPC。
  * 并发契约（spec 02 §4）：
  *   - create/register/freeze/deactivate/destroy : 构建线程（外部串行）
- *   - write_frame/commit                        : 宿主线程（外部串行）
+ *   - write_frame/replace_domain/commit         : 宿主线程（外部串行）
  *   - read/snapshot/lookup/observe              : 任意线程（freeze 后）
  * P0 范围：生命周期 + 注册 + freeze + 名字表（datalink/reader 为占位）。
  */
@@ -134,8 +134,12 @@ typedef struct {
     uint8_t       quality;
 } sdbus_wr_ent_t;
 
+/* 局部修改：整批校验后写入；非 NULL 的空批次为 no-op。 */
 sdbus_status_t sdbus_write_frame(sdbus_t* bus, sdbus_domain_t dom,
                                  const sdbus_wr_ent_t* ents, size_t n);
+/* 整域替换：按 index 从 0 起顺序提供域的所有测点，不拷旧底版。 */
+sdbus_status_t sdbus_replace_domain(sdbus_t* bus, sdbus_domain_t dom,
+                                    const sdbus_wr_ent_t* ents, size_t n);
 sdbus_status_t sdbus_commit(sdbus_t* bus);
 
 /* 与 commit_ts / last_update_ts 同源同粒度的当前时间（ts_unit），

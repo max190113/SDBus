@@ -121,13 +121,16 @@ cmake --build build-perf --target linux_perf -j
 ./build-perf/linux_perf read 2
 ./build-perf/linux_perf full 2
 ./build-perf/linux_perf sparse 2
+./build-perf/linux_perf full-replace 2
+./build-perf/linux_perf sparse-replace 2
 ./build-perf/linux_perf concurrent 2 4 6 8 10
 ```
 
 工作负载有 20 个域、每域 32 个 U32 点。`full` 每帧写 20 个域，
-`sparse` 每帧写 2/20 域（10%）；并发 case 是一个写者加四个独立读者。
+`sparse` 每帧写 2/20 域（10%）；对应的 `-replace` 用例使用同样的数据和域
+分布，将 `write_frame` 换成 `replace_domain`。并发 case 是一个写者加四个独立读者。
 输出吞吐、成功 commit 的 E_BUSY 比例及抽样 P50/P99 纳秒值；写延迟样本只
-统计成功 commit。延迟是端到端 `read` 或 `write_frame + commit` API 路径，
+统计成功 commit。延迟是端到端 `read` 或域写入加 `commit` 的 API 路径，
 仅代表运行机器与配置，不视为跨机器性能保证；此微基准不测 MCU 中断时延。
 
 ## 调试技巧（配合 ASan）

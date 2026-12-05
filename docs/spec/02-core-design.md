@@ -118,8 +118,7 @@ struct sdbus_s {
 | API | 允许调用者 | 原因 |
 |---|---|---|
 | create / register_* / freeze / deactivate | 单线程（构建期外部同步） | 状态机构建段 |
-| write_frame / commit | **单线程或外部串行化** | 都操作 back，commit 发布 back，并发会撕裂快照 |
-| write_frame（不同域）×N 线程 | 允许 | 区段内存不相交（可选声明，v0 标注但压测覆盖） |
+| write_frame / replace_domain / commit | **单线程或外部串行化（含不同域）** | 都操作 back，commit 发布 back，并发会撕裂快照 |
 | read / snapshot_ref / snapshot_read / unref | 任意线程、任意时刻（freeze 后） | pin 协议保护 |
 | lookup / observe 族 | 任意线程 | 全部只读数据 |
 
@@ -128,29 +127,30 @@ struct sdbus_s {
 ### 5.1 数据面写入与发布（宿主线程，write/commit 串行）
 
 ```
-write_frame(dom, ents, n):                        # 写当前 back
-  foreach e in ents:
-    校验 e.index < n_points 且值类型 == 声明类型        # 类型安全
-    if bus->last_dirty[dom->id] > back->valid_thru:    # lazy 拷贝
-        memcpy(back->region[dom] ← front->region[dom]) # 先还原最新底版
-    写值区（按 type 定长）+ ts[]/quality[] 旁挂
-  bus->last_dirty[dom->id] = seq_gen + 1           # 记为待发布序号
+write_frame(dom, ents, n):
+  先校验完整批次的 index 和类型；合法空批次不改变状态
+  if !dirty[dom->id] && last_dirty[dom->id] > back->valid_thru:
+    memcpy(back->region[dom] ← front->region[dom])
+  写指定测点的值、ts 和 quality
+  dirty[dom->id] = 1
+
+replace_domain(dom, ents, n):
+  要求所有测点按索引顺序出现，先校验完整批次
+  直接写完整域，不补旧底版
   dirty[dom->id] = 1
 
 commit():
-  1. 补拷缺口：扫描全部域，凡 last_dirty[id] > back->valid_thru
-     且 dirty[id]==0 的域 → 从 front 补拷进 back（防隔拍更新回退）
-  2. 选候选 back：扫描 pool，取 refcnt==0（acquire 读）且
+  1. 选候选 back：扫描 pool，取 refcnt==0（acquire 读）且
      ≠ 当前 back 且 ≠ 当前 front 者
-     无 → SDBUS_E_BUSY（fail-fast，宿主决定重试策略）
+     无 → SDBUS_E_BUSY（不发布或补拷，保留暂存写入，宿主决定重试策略）
      两条排除与 acquire 均不可省，论证见 §5.4。
-     【实现顺序偏离备注】：候选确定先于发布。若按"先发布后扫描"，
-     可能出现数据已发布却向调用方返回 E_BUSY 的语义裂缝；
-     先扫描保证 commit 要么整体成功、要么零副作用返回 E_BUSY。
+  2. 补拷缺口：扫描全部域，凡 last_dirty[id] > back->valid_thru
+     且 dirty[id]==0 的域 → 从 front 补拷进 back（防隔拍更新回退）
   3. back->seq = ++seq_gen; valid_thru = seq; commit_ts = now
+     仅 dirty 域推进最后更新序号与发布时间；冻结到本版元数据
   4. atomic_store(&back->epoch, epoch+1, release)   # 见 5.4 论证
   5. old_front = atomic_exchange(&front, back, release)
-     back = 候选（步骤 2 已确定）
+     back = 候选（步骤 1 已确定）
   6. 清本拍 dirty[] 标志
 
 freeze 初始化约定（正确性必需）：freeze 时全部池 buffer 整体清零，
@@ -158,9 +158,9 @@ freeze 初始化约定（正确性必需）：freeze 时全部池 buffer 整体�
 自洽，从未写过的域发布全零（合法快照），绝不会发布未初始化内存。
 ```
 
-- lazy 语义：**连续更新的域**在 write 时顺手还原底版（摊入写路径）；
-  **隔拍更新的域**由 commit 补拷兜底 → 发布版对全部域均为最新已提交值。
-- 补扫 O(n_domains)（几百域 ≈ µs），实际拷贝量只发生在稀疏更新场景。
+- lazy 语义：局部写入只在本拍首次写且底版落后时补拷；未写的落后域在
+  发布前补拷。整域替换不补拷，发布后不再修改该版本。
+- 补扫 O(n_domains)，补拷量取决于底版落后的域和本拍的写入方式。
 - 池大小：`pool_n = 2(前台+后台) + 1(回收槽) + H(并发长持有)`，
   **H 可配置**（freeze），默认 pool_n=4（H=1）。**下界 = 3**：候选 back
   必须同时排除 front 与 back，池不足 3 则永远没有可提交候选，`pool_n<3`
