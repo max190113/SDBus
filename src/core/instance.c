@@ -22,10 +22,10 @@ sdbus_t* sdbus_create(const sdbus_config_t* cfg)
 
     /* 域配额一次性分配（动态模式；spec 02 §3.4 domains 数组） */
     bus->domains = (sdbus_domain_t)sdbus_plat_alloc(
-        sizeof(sdbus_domain_t[1]) * SDBUS_MAX_DOMAINS, 0);
+        sizeof *bus->domains * SDBUS_MAX_DOMAINS, 0);
     if (!bus->domains) { sdbus_plat_free(bus); return NULL; }
     memset(bus->domains, 0,
-           sizeof(sdbus_domain_t[1]) * SDBUS_MAX_DOMAINS);
+           sizeof *bus->domains * SDBUS_MAX_DOMAINS);
     return bus;
 }
 
