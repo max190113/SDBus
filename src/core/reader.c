@@ -65,7 +65,12 @@ static sdbus_status_t sdbus_copy_out(const sdbus_t* bus,
         /* 版本化新鲜度：dseq 随版本走，旧快照如实报旧拍（§5.5/T14） */
         meta->seq         = b->seq;
         meta->commit_ts   = b->commit_ts;
-        meta->last_dirty  = SDBUF_DSEQ(b, bus->data_size)[dom->id];
+        meta->last_dirty  = SDBUF_DSEQ(b, bus->data_size,
+                                       bus->n_domains)[dom->id];
+        meta->last_update_ts = SDBUF_DTS(b, bus->data_size)[dom->id];
+        /* 本版本未更新该域 = 沿用旧切片；seq==0 为未发布过的初始全零版 */
+        meta->stale = (b->seq == 0 ||
+                       meta->last_dirty != (uint32_t)b->seq) ? 1u : 0u;
         meta->was_retried = 0;
     }
     return SDBUS_OK;

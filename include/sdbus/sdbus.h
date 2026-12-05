@@ -138,6 +138,10 @@ sdbus_status_t sdbus_write_frame(sdbus_t* bus, sdbus_domain_t dom,
                                  const sdbus_wr_ent_t* ents, size_t n);
 sdbus_status_t sdbus_commit(sdbus_t* bus);
 
+/* 与 commit_ts / last_update_ts 同源同粒度的当前时间（ts_unit），
+ * 供消费者计算快照/域年龄；任意线程可调用 */
+uint64_t       sdbus_now(const sdbus_t* bus);
+
 /* ---- 读路径（P1/P2 实现；P0 占位） ---- */
 typedef struct {
     void*    value_buf;  size_t value_cap;  /* 出：稠密值区整段 */
@@ -149,6 +153,14 @@ typedef struct {
     uint64_t seq, commit_ts;
     uint32_t last_dirty;
     int      was_retried;
+    /* 旧切片标记（沿用上一次更新的值时置位）：
+     *   stale=1 ⇔ 本版本未更新该域（last_dirty != seq），或 seq==0；
+     *   last_update_ts = 该域最后一次随 commit 发布时的 commit_ts
+     *   （ts_unit 粒度；从未更新为 0）。
+     * 总线停更（commit 连续失败/宿主卡住）时 stale 不会变化，
+     * 须用 sdbus_now(bus) - commit_ts 判断快照年龄。 */
+    uint64_t last_update_ts;
+    uint8_t  stale;
 } sdbus_read_meta_t;
 
 typedef struct sdbus_snapshot_s sdbus_snapshot_t;

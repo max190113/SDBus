@@ -59,16 +59,20 @@ typedef struct {
     uint64_t     valid_thru;  /* 数据截至的提交序号（lazy 簿记，§5.1） */
     /* --- header end；cache line 对齐随 P2/O8 --- */
     uint8_t      data[];      /* 全域区段连续（布局见 sdbus_region_t）
-                                 尾部附加 uint32_t dseq[n_domains]
-                                 （版本化 last_dirty，§5.5 新鲜度） */
+                                 尾部附加 uint64_t dts[n_domains]
+                                 与 uint32_t dseq[n_domains]
+                                 （版本化新鲜度，§5.5） */
 } sdbuf_t;
 
-/* data 末尾的 per-domain 已提交序号（u32 截断，公开 API 同宽）。
- * data_size 是全域 8 对齐拼接，4 对齐天然满足 */
-#define SDBUF_DSEQ(b, data_size) \
-    ((uint32_t*)((b)->data + (data_size)))
+/* data 末尾的 per-domain 新鲜度：dts = 该域最后更新所在 commit 的
+ * commit_ts；dseq = 该域最后更新的提交序号（u32 截断，公开 API 同宽）。
+ * data_size 是全域 8 对齐拼接，dts 在前保证 8 对齐 */
+#define SDBUF_DTS(b, data_size) \
+    ((uint64_t*)((b)->data + (data_size)))
+#define SDBUF_DSEQ(b, data_size, n_domains) \
+    ((uint32_t*)((b)->data + (data_size) + 8u * (n_domains)))
 #define SDBUF_TOTAL(bus) \
-    (sizeof(sdbuf_t) + (bus)->data_size + 4u * (bus)->n_domains)
+    (sizeof(sdbuf_t) + (bus)->data_size + 12u * (bus)->n_domains)
 
 /* ---- 快照句柄（spec 02 §5.5；跨拍长持有） ---- */
 #define SDBUS_SNAP_MAGIC UINT32_C(0x534E4150)  /* 'SNAP' */
@@ -100,6 +104,7 @@ struct sdbus_s {
     sdbuf_t*           back;            /* 在写版本（宿主私有） */
     uint64_t           seq_gen;
     uint64_t           last_dirty[SDBUS_MAX_DOMAINS]; /* 每域最后写入的提交序号 */
+    uint64_t           dirty_ts[SDBUS_MAX_DOMAINS];   /* 每域最后发布更新的 commit_ts */
     uint8_t            dirty[SDBUS_MAX_DOMAINS];      /* 本拍已写，一域一字节 */
     /* —— 观测计数（P3）—— n_retries 读者线程累计须原子，其余宿主私有 */
     sdbus_a_u32        n_retries;   /* pin 双校验重试累计 */

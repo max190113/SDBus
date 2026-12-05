@@ -43,6 +43,7 @@ sdbus_status_t sdbus_pool_init(sdbus_t* bus)
 
     bus->seq_gen = 0;
     memset(bus->last_dirty, 0, sizeof bus->last_dirty);
+    memset(bus->dirty_ts, 0, sizeof bus->dirty_ts);
     memset(bus->dirty, 0, sizeof bus->dirty);
 
     /* spec 04 §3.3 固化①：发布 seq=0 全零初始版本（epoch=1），
@@ -96,6 +97,7 @@ sdbus_status_t sdbus_pool_reset(sdbus_t* bus)
     }
     bus->seq_gen = 0;
     memset(bus->last_dirty, 0, sizeof bus->last_dirty);
+    memset(bus->dirty_ts, 0, sizeof bus->dirty_ts);
     memset(bus->dirty, 0, sizeof bus->dirty);
     sdbus_a_store_rlx32(&bus->pool[0]->epoch, 1);   /* 重新发布初版 */
     sdbus_a_store_rel_ptr(&bus->front, bus->pool[0]);
@@ -161,6 +163,13 @@ sdbus_status_t sdbus_write_frame(sdbus_t* bus, sdbus_domain_t dom,
     return SDBUS_OK;
 }
 
+/* ---- 时间源：与 commit_ts 同源同粒度（ts_unit） ---- */
+uint64_t sdbus_now(const sdbus_t* bus)
+{
+    uint64_t now = sdbus_plat_now_us();
+    return (bus && bus->ts_unit == SDBUS_TS_MS) ? now / 1000u : now;
+}
+
 /* ---- commit ---- */
 sdbus_status_t sdbus_commit(sdbus_t* bus)
 {
@@ -198,12 +207,17 @@ sdbus_status_t sdbus_commit(sdbus_t* bus)
     sdbuf_t* pub = bus->back;
     pub->seq        = ++bus->seq_gen;
     pub->valid_thru = pub->seq;
-    uint64_t now = sdbus_plat_now_us();
-    pub->commit_ts  = (bus->ts_unit == SDBUS_TS_MS) ? now / 1000u : now;
+    pub->commit_ts  = sdbus_now(bus);
     {
-        uint32_t* ds = SDBUF_DSEQ(pub, bus->data_size);
-        for (size_t i = 0; i < bus->n_domains; i++)
+        /* 本拍写过的域（含先前 E_BUSY 未发布、随本拍补发的）记录更新时刻；
+         * 未写的域沿用旧值，dts/dseq 保持原更新拍，读侧据此标 stale */
+        uint64_t* dt = SDBUF_DTS(pub, bus->data_size);
+        uint32_t* ds = SDBUF_DSEQ(pub, bus->data_size, bus->n_domains);
+        for (size_t i = 0; i < bus->n_domains; i++) {
+            if (bus->dirty[i]) bus->dirty_ts[i] = pub->commit_ts;
+            dt[i] = bus->dirty_ts[i];
             ds[i] = (uint32_t)bus->last_dirty[i];
+        }
     }
 
     /* 3/4. 发布（epoch 先于 front，顺序不可换——§5.4 双重校验前提） */

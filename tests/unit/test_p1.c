@@ -208,6 +208,56 @@ static void t_pool(void)
     sdbus_destroy(b);
 }
 
+/* 旧切片标记：写者未更新的域沿用旧值，stale=1，last_update_ts 保持原更新时刻；
+ * commit E_BUSY 期间写入的数据随下次成功 commit 发布，时间取实际发布时刻 */
+static void t_stale_slice(void)
+{
+    sdbus_t* b = build(3);
+    sdbus_domain_t cell = sdbus_lookup_domain(b, "cellpack");
+    sdbus_domain_t pwr  = sdbus_lookup_domain(b, "power");
+    uint16_t cv[3]; float pv[2];
+    sdbus_read_req_t rc_ = { .value_buf = cv, .value_cap = sizeof cv };
+    sdbus_read_req_t rp  = { .value_buf = pv, .value_cap = sizeof pv };
+    sdbus_read_meta_t m;
+
+    CHECK(sdbus_read(b, cell, &rc_, &m) == SDBUS_OK, "read initial");
+    CHECK(m.stale == 1 && m.last_update_ts == 0, "initial version is stale");
+
+    sdbus_snapshot_t* s1 = sdbus_snapshot_ref(b);   /* 占住 seq0 buffer */
+    CHECK(s1 != NULL, "pin initial");
+
+    CHECK(wr_u16(b, cell, 0, 7) == SDBUS_OK, "w cell");
+    CHECK(sdbus_commit(b) == SDBUS_OK, "c1");
+    CHECK(sdbus_read(b, cell, &rc_, &m) == SDBUS_OK, "r cell c1");
+    uint64_t cell_ts = m.commit_ts;
+    CHECK(m.stale == 0 && m.last_update_ts == cell_ts, "fresh cell at c1");
+    CHECK(sdbus_read(b, pwr, &rp, &m) == SDBUS_OK, "r pwr c1");
+    CHECK(m.stale == 1 && m.last_update_ts == 0, "never-written pwr stale");
+
+    /* 池 3 = s1 + front + back 全占 → 本拍写 pwr 但 commit E_BUSY */
+    sdbus_snapshot_t* s2 = sdbus_snapshot_ref(b);
+    CHECK(s2 != NULL, "pin c1");
+    sdbus_wr_ent_t e = { .index = 0, .type = SDBUS_T_F32,
+                         .val.f32 = 2.5f, .ts = 9, .quality = 1 };
+    CHECK(sdbus_write_frame(b, pwr, &e, 1) == SDBUS_OK, "w pwr");
+    CHECK(sdbus_commit(b) == SDBUS_E_BUSY, "commit fails while pool pinned");
+    CHECK(sdbus_read(b, pwr, &rp, &m) == SDBUS_OK, "r pwr after busy");
+    CHECK(m.seq == 1 && m.stale == 1 && pv[0] == 0.f,
+          "failed commit keeps old slice");
+    CHECK(sdbus_now(b) >= m.commit_ts, "snapshot age computable");
+
+    sdbus_snapshot_unref(s1);
+    sdbus_snapshot_unref(s2);
+    CHECK(sdbus_commit(b) == SDBUS_OK, "retry commit");
+    CHECK(sdbus_read(b, pwr, &rp, &m) == SDBUS_OK, "r pwr c2");
+    CHECK(pv[0] == 2.5f && m.seq == 2 && m.stale == 0 &&
+          m.last_update_ts == m.commit_ts, "deferred data published fresh");
+    CHECK(sdbus_read(b, cell, &rc_, &m) == SDBUS_OK, "r cell c2");
+    CHECK(cv[0] == 7 && m.stale == 1 && m.last_dirty == 1 &&
+          m.last_update_ts == cell_ts, "old cell slice keeps update time");
+    sdbus_destroy(b);
+}
+
 int main(void)
 {
     t_init_version();
@@ -216,6 +266,7 @@ int main(void)
     t13_sparse();
     t15_types();
     t_pool();
+    t_stale_slice();
     if (g_fail) { printf("%d FAILURES\n", g_fail); return 1; }
     printf("P1 tests: all passed\n");
     return 0;
