@@ -34,12 +34,7 @@ cmake -S . -B build && cmake --build build -j
 cd build && ctest
 ```
 
-平台形态：`-DSDBUS_PLAT=c11|mcu`（`mcu` = **单核** port：原子降级为
-编译器屏障 + 关中断 RMW、静态 arena 分配、SysTick 时钟；多线程用例
-不注册）。交叉：`cmake/toolchain-aarch64.cmake`（AArch64 Linux，
-qemu-user）、`cmake/toolchain-cortex-m3.cmake`（Cortex-M3 裸机，强制
-mcu，`qemu-system-arm -M mps2-an385` + semihosting 跑 ctest）。
-静态 schema 产品：
+平台形态：`-DSDBUS_PLAT=c11|mcu`；静态 schema 产品：
 `-DSDBUS_CFG_STATIC_SCHEMA=1`（register 族返 ENOTSUP，布局走生成表）。
 
 **本机跑 ASan 目标前必读**：`docs/testing.md` §ASLR——高熵随机化
@@ -51,26 +46,20 @@ mcu，`qemu-system-arm -M mps2-an385` + semihosting 跑 ctest）。
 |---|---|
 | `include/sdbus/` | 公共 API（单头） |
 | `src/core/` | 状态机 / 布局 / 池 / 读写 / 观测 |
-| `src/platform/` | port 层：分配钩子 + 原子窄接口（c11 / 单核 mcu，spec 03） |
-| `ports/mps2-an385/` | qemu 裸机 BSP：向量表、启动、链接脚本 |
+| `src/platform/` | port 层：分配钩子 + 原子窄接口（spec 03） |
 | `tools/gen_binding.py` | 点表（JSON/YAML）→ const 布局表 + 特化访问器 |
-| `tests/` | p0~p4s（单元/并发/白盒）、TSan 脚本用例、`mcu/` ISR 抢占用例 |
+| `tests/` | p0~p4p4s（单元/并发/白盒）、TSan 脚本用例 |
 | `examples/` | `simple.c`（单进程裸用）、`rtdb_proto/`（跨进程 mmap 原型） |
 | `scripts/` | TSan 运行、静态/动态体积对比 |
 | `docs/spec/` | 00 概览 ~ 04 架构（决策与理由都在这） |
 | `docs/testing.md` | 构建/测试操作手册 |
 | `docs/dev-log.md` | 开发精髓：权衡点 / 亮点 / 踩坑 |
 
-## 测试矩阵
+## 测试矩阵（ctest 10 项）
 
-p0（骨架）· p1（数据面）· create_alloc_fail（分配故障注入）·
-mcu_clock（SysTick 回绕计算）·
-p2/p2_tsan（并发+TSan）· p3（观测）·
+p0（骨架）· p1（数据面）· p2/p2_tsan（并发+TSan）· p3（观测）·
 p4（静态 schema golden）· p4s（静态配置整库编译）· example ·
-rtdb_proto / rtdb_crash（跨进程 + 对端崩溃）—— c11 port 共 12 项。
-
-Cortex-M3 裸机跑单线程子集（p0 p1 p3 p4 p4s mcu_clock example）+ `mcu_isr`：
-主循环写+读，SysTick ISR 读者抢占并跨 tick 长持快照。
+rtdb_proto / rtdb_crash（跨进程 + 对端崩溃）。
 
 ## 边界（诚实声明）
 

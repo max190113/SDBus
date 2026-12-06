@@ -52,11 +52,11 @@ int main(void)
 
     if (sdbus_snapshot_read(snap, cell, &rq, &m) != SDBUS_OK) return 1;
     printf("snapshot : seq=%llu volt=%u (frozen at tick 10)\n",
-           (unsigned long long)m.seq, v[0]);
+           (unsigned long long)m.version.seq, v[0]);
 
     if (sdbus_read(bus, cell, &rq, &m) != SDBUS_OK) return 1;
     printf("live read: seq=%llu volt=%u (tick 20)\n",
-           (unsigned long long)m.seq, v[0]);
+           (unsigned long long)m.version.seq, v[0]);
     sdbus_snapshot_unref(snap);                    /* 快照归还，池恢复 */
 
     /* 4. 观测：stats 与 dump */

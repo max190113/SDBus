@@ -42,10 +42,9 @@ Flavors:
 
 | Option | Meaning |
 |---|---|
-| `-DSDBUS_PLAT=c11\|mcu` | platform port (default `c11`). `mcu` = **single-core** port: atomics become compiler barriers + IRQ-masked RMW, static-arena allocator, SysTick clock. Multi-threaded tests are not registered for `mcu` |
+| `-DSDBUS_PLAT=c11\|mcu` | platform allocation layer (default `c11`) |
 | `-DSDBUS_CFG_STATIC_SCHEMA=1` | static-schema build: register-family APIs return `ENOTSUP`, layout comes from generated tables |
-| `-DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-aarch64.cmake` | AArch64 Linux cross build (`c11` port), tests run under `qemu-aarch64-static` |
-| `-DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-cortex-m3.cmake` | Cortex-M3 bare-metal build (forces `mcu`), tests run on `qemu-system-arm -M mps2-an385` via semihosting |
+| `-DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-aarch64.cmake` | AArch64 cross build, tests run under `qemu-aarch64-static` |
 
 > **Note (ASan on high-entropy ASLR kernels):** sanitizer targets can die
 > probabilistically with `DEADLYSIGNAL` when ASLR entropy is high. The
@@ -61,33 +60,24 @@ TSan is exercised by a standalone clang script (Ubuntu's gcc-9 lacks
 |---|---|
 | `include/sdbus/` | public API (single header) |
 | `src/core/` | state machine / layout / pool / read-write / metrics |
-| `src/platform/` | porting layer: allocation hooks + narrow atomic interface (`c11` / single-core `mcu`) |
-| `ports/mps2-an385/` | bare-metal BSP for qemu: vector table, startup, linker script |
+| `src/platform/` | porting layer: allocation hooks + narrow atomic interface |
 | `tools/gen_binding.py` | point tables (JSON/YAML) -> `const` layout tables + typed accessors |
-| `tests/` | p0…p4s (unit / concurrency / whitebox), TSan case, `mcu/` ISR-preemption case |
+| `tests/` | p0…p4s (unit / concurrency / whitebox), TSan case |
 | `examples/` | `simple.c` (in-process), `rtdb_proto/` (cross-process mmap prototype) |
 | `scripts/` | TSan runner, static/dynamic size comparison |
 | `docs/spec/` | specs 00–04 — decisions and rationale (in Chinese) |
 | `docs/testing.md` | build/test operations manual (in Chinese) |
 | `docs/dev-log.md` | development log: trade-offs / highlights / pitfalls (in Chinese) |
 
-## Test matrix
+## Test matrix (`ctest`, 10 tests)
 
-`p0` skeleton · `p1` data plane · `create_alloc_fail` allocation fault
-injection · `mcu_clock` SysTick rollover arithmetic ·
-`p2`/`p2_tsan` concurrency + TSan ·
+`p0` skeleton · `p1` data plane · `p2`/`p2_tsan` concurrency + TSan ·
 `p3` metrics · `p4` static-schema golden · `p4s` whole-lib static build ·
 `example` · `rtdb_proto` / `rtdb_crash` cross-process + peer-crash
-behavioral contract — 12 tests on the `c11` port.
+behavioral contract.
 
-The Cortex-M3 bare-metal build runs the single-threaded subset (`p0` `p1`
-`p3` `p4` `p4s` `mcu_clock` `example`) plus `mcu_isr`: the main loop writes
-and reads while a SysTick ISR reader preempts it and holds snapshots across
-ticks.
-
-CI runs x86-64 (gcc, sanitizers, host-equivalent `mcu`), AArch64
-(cross-gcc under `qemu-user`) and Cortex-M3 (`arm-none-eabi-gcc` under
-`qemu-system-arm`).
+CI runs the full matrix on x86-64 (gcc, sanitizers) and AArch64
+(cross-gcc under `qemu-user`).
 
 ## Scope & honest boundaries
 

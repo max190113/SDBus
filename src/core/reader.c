@@ -12,7 +12,7 @@
  * 若读者看到 RUN，则其 refcnt++ 必定先于 drain 的 refcnt 读（drain 会
  * 等它 unpin）；否则读者看到 BUILD 自行 unpin 返回 ENOTRUN。
  * 缺这一条，freeze 的 drain 可能漏掉"刚过状态检查、尚未计数"的读者。 */
-static sdbuf_t* sdbus_pin(sdbus_t* bus, uint32_t* retries)
+sdbuf_t* sdbus_core_pin(sdbus_t* bus, uint32_t* retries)
 {
     for (;;) {
         sdbuf_t* b = (sdbuf_t*)sdbus_a_load_acq_ptr(&bus->front);
@@ -40,17 +40,17 @@ static sdbuf_t* sdbus_pin(sdbus_t* bus, uint32_t* retries)
     }
 }
 
-static void sdbus_unpin(sdbuf_t* b)
+void sdbus_core_unpin(sdbuf_t* b)
 {
     sdbus_a_fetch_sub_rel32(&b->refcnt, 1);
 }
 
 /* 从已 pin 的 buffer 拷出（read 与 snapshot_read 共用） */
-static sdbus_status_t sdbus_copy_out(const sdbus_t* bus,
-                                     const sdbus_domain_t dom,
-                                     const sdbuf_t* b,
-                                     sdbus_read_req_t* req,
-                                     sdbus_read_meta_t* meta)
+sdbus_status_t sdbus_core_copy_out(const sdbus_t* bus,
+                                   const sdbus_domain_t dom,
+                                   const sdbuf_t* b,
+                                   sdbus_read_req_t* req,
+                                   sdbus_read_meta_t* meta)
 {
     memcpy(req->value_buf, b->data + dom->region.value_off,
            dom->region.value_size);
@@ -63,14 +63,13 @@ static sdbus_status_t sdbus_copy_out(const sdbus_t* bus,
 
     if (meta) {
         /* 版本化新鲜度：dseq 随版本走，旧快照如实报旧拍（§5.5/T14） */
-        meta->seq         = b->seq;
-        meta->commit_ts   = b->commit_ts;
-        meta->last_dirty  = SDBUF_DSEQ(b, bus->data_size,
-                                       bus->n_domains)[dom->id];
-        meta->last_update_ts = SDBUF_DTS(b, bus->data_size)[dom->id];
-        /* 本版本未更新该域 = 沿用旧切片；seq==0 为未发布过的初始全零版 */
-        meta->stale = (b->seq == 0 ||
-                       meta->last_dirty != (uint32_t)b->seq) ? 1u : 0u;
+        meta->version.seq       = b->seq;
+        meta->version.commit_ts = b->commit_ts;
+        meta->last_dirty  = SDBUF_DSEQ(b, bus->data_size)[dom->id];
+        meta->last_update_ts =
+            SDBUF_LAST_UPDATE_TS(b, bus->data_size, bus->n_domains)[dom->id];
+        meta->updated_this_seq =
+            (uint8_t)(b->seq != 0 && meta->last_dirty == b->seq);
         meta->was_retried = 0;
     }
     return SDBUS_OK;
@@ -86,11 +85,11 @@ sdbus_status_t sdbus_read(sdbus_t* bus, sdbus_domain_t dom,
         req->value_cap < dom->region.value_size) return SDBUS_E_INVAL;
 
     uint32_t retries = 0;
-    sdbuf_t* b = sdbus_pin(bus, &retries);
+    sdbuf_t* b = sdbus_core_pin(bus, &retries);
     if (!b) return SDBUS_E_NOTRUN;      /* §7a：pin 期间被 deactivate */
-    rc = sdbus_copy_out(bus, dom, b, req, meta);
+    rc = sdbus_core_copy_out(bus, dom, b, req, meta);
     if (meta) meta->was_retried = retries;
-    sdbus_unpin(b);
+    sdbus_core_unpin(b);
     return rc;
 }
 
@@ -101,12 +100,12 @@ sdbus_snapshot_t* sdbus_snapshot_ref(sdbus_t* bus)
         sdbus_a_load_acq32(&bus->state) != SDBUS_S_RUN) return NULL;
 
     uint32_t retries = 0;
-    sdbuf_t* b = sdbus_pin(bus, &retries);
+    sdbuf_t* b = sdbus_core_pin(bus, &retries);
     if (!b) return NULL;               /* §7a：pin 期间被 deactivate */
 
     sdbus_snapshot_t* snap =
         (sdbus_snapshot_t*)sdbus_plat_alloc(sizeof *snap, 0);
-    if (!snap) { sdbus_unpin(b); return NULL; }  /* alloc 失败含首试即败 */
+    if (!snap) { sdbus_core_unpin(b); return NULL; }  /* alloc 失败含首试即败 */
     snap->magic = SDBUS_SNAP_MAGIC;
     snap->bus   = bus;
     snap->buf   = b;
@@ -127,13 +126,13 @@ sdbus_status_t sdbus_snapshot_read(const sdbus_snapshot_t* snap,
     if (!req || !req->value_buf ||
         req->value_cap < dom->region.value_size) return SDBUS_E_INVAL;
 
-    return sdbus_copy_out(snap->bus, dom, snap->buf, req, meta);
+    return sdbus_core_copy_out(snap->bus, dom, snap->buf, req, meta);
 }
 
 void sdbus_snapshot_unref(sdbus_snapshot_t* snap)
 {
     if (!snap || snap->magic != SDBUS_SNAP_MAGIC) return;
     snap->magic = 0;          /* 双 unref 二次进入时 magic 失配被挡 */
-    sdbus_unpin(snap->buf);
+    sdbus_core_unpin(snap->buf);
     sdbus_plat_free(snap);
 }

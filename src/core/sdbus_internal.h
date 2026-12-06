@@ -59,20 +59,29 @@ typedef struct {
     uint64_t     valid_thru;  /* 数据截至的提交序号（lazy 簿记，§5.1） */
     /* --- header end；cache line 对齐随 P2/O8 --- */
     uint8_t      data[];      /* 全域区段连续（布局见 sdbus_region_t）
-                                 尾部附加 uint64_t dts[n_domains]
-                                 与 uint32_t dseq[n_domains]
-                                 （版本化新鲜度，§5.5） */
+                                 尾部附加 uint64_t dseq[] 与 last_update_ts[]
+                                 （按域版本化新鲜度） */
 } sdbuf_t;
 
-/* data 末尾的 per-domain 新鲜度：dts = 该域最后更新所在 commit 的
- * commit_ts；dseq = 该域最后更新的提交序号（u32 截断，公开 API 同宽）。
- * data_size 是全域 8 对齐拼接，dts 在前保证 8 对齐 */
-#define SDBUF_DTS(b, data_size) \
-    ((uint64_t*)((b)->data + (data_size)))
-#define SDBUF_DSEQ(b, data_size, n_domains) \
-    ((uint32_t*)((b)->data + (data_size) + 8u * (n_domains)))
+/* 读与订阅共用的 pin/copy 路径。 */
+sdbuf_t* sdbus_core_pin(sdbus_t* bus, uint32_t* retries);
+void sdbus_core_unpin(sdbuf_t* b);
+sdbus_status_t sdbus_core_copy_out(const sdbus_t* bus,
+                                   const sdbus_domain_t dom,
+                                   const sdbuf_t* b,
+                                   sdbus_read_req_t* req,
+                                   sdbus_read_meta_t* meta);
+
+/* data 末尾的 per-domain 完整序号与最后更新时间，元数据起点 8 字节对齐。 */
+#define SDBUF_META_OFF(data_size) \
+    (((data_size) + 7u) & ~(size_t)7u)
+#define SDBUF_DSEQ(b, data_size) \
+    ((uint64_t*)((b)->data + SDBUF_META_OFF(data_size)))
+#define SDBUF_LAST_UPDATE_TS(b, data_size, n_domains) \
+    (SDBUF_DSEQ((b), (data_size)) + (n_domains))
 #define SDBUF_TOTAL(bus) \
-    (sizeof(sdbuf_t) + (bus)->data_size + 12u * (bus)->n_domains)
+    (sizeof(sdbuf_t) + SDBUF_META_OFF((bus)->data_size) + \
+     2u * sizeof(uint64_t) * (bus)->n_domains)
 
 /* ---- 快照句柄（spec 02 §5.5；跨拍长持有） ---- */
 #define SDBUS_SNAP_MAGIC UINT32_C(0x534E4150)  /* 'SNAP' */
@@ -103,8 +112,8 @@ struct sdbus_s {
     sdbus_a_ptr        front;           /* 当前已发布版本（原子） */
     sdbuf_t*           back;            /* 在写版本（宿主私有） */
     uint64_t           seq_gen;
-    uint64_t           last_dirty[SDBUS_MAX_DOMAINS]; /* 每域最后成功发布更新的序号 */
-    uint64_t           dirty_ts[SDBUS_MAX_DOMAINS];   /* 每域最后发布更新的 commit_ts */
+    uint32_t           pub_gen;          /* 每次成功 freeze 递增，废弃旧订阅 */
+    uint64_t           last_dirty[SDBUS_MAX_DOMAINS]; /* 每域最后写入的提交序号 */
     uint8_t            dirty[SDBUS_MAX_DOMAINS];      /* 本拍已写，一域一字节 */
     /* —— 观测计数（P3）—— n_retries 读者线程累计须原子，其余宿主私有 */
     sdbus_a_u32        n_retries;   /* pin 双校验重试累计 */

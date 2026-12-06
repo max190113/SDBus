@@ -15,8 +15,8 @@ sdbus_t* sdbus_create(const sdbus_config_t* cfg)
     memset(bus, 0, sizeof *bus);
 
     bus->magic       = SDBUS_BUS_MAGIC;
-    sdbus_a_init32(&bus->state, SDBUS_S_BUILD);
-    sdbus_a_init32(&bus->n_retries, 0);
+    atomic_init(&bus->state, SDBUS_S_BUILD);
+    atomic_init(&bus->n_retries, 0);
     bus->ts_unit     = cfg->ts_unit;
     bus->pool_n_cfg  = cfg->pool_n ? cfg->pool_n : SDBUS_POOL_N;
 

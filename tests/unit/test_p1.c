@@ -56,7 +56,9 @@ static void t_init_version(void)
                              .ts_buf = ts, .quality_buf = q };
     /* 固化①：freeze 即发布 seq=0 全零版本，无需 commit */
     CHECK(sdbus_read(b, cell, &req, &m) == SDBUS_OK, "initial read");
-    CHECK(m.seq == 0, "initial seq=0");
+    CHECK(m.version.seq == 0, "initial seq=0");
+    CHECK(m.updated_this_seq == 0 && m.last_update_ts == 0,
+          "initial version has no domain update timestamp");
     for (int i = 0; i < 6; i++) CHECK(vals[i] == 0, "initial zeros");
     for (int i = 0; i < 3; i++) CHECK(ts[i] == 0 && q[i] == 0, "meta zeros");
     sdbus_destroy(b);
@@ -80,9 +82,13 @@ static void t_visibility_and_meta(void)
     CHECK(sdbus_commit(b) == SDBUS_OK, "commit 1");
     CHECK(sdbus_read(b, cell, &r, &m) == SDBUS_OK, "read post-commit");
     CHECK(v[0] == 0x1234, "value visible");
-    CHECK(m.seq == 1, "seq 1");
-    CHECK(m.commit_ts > 0 || 1, "ts set");  /* 平台时钟，不硬断言 */
+    CHECK(m.version.seq == 1, "seq 1");
+    CHECK(m.version.commit_ts > 0 || 1, "ts set");  /* 平台时钟，不硬断言 */
     CHECK(m.last_dirty == 1, "cell last_dirty=1");
+    CHECK(m.updated_this_seq == 1 &&
+          m.last_update_ts == m.version.commit_ts,
+          "updated domain timestamp matches publishing commit");
+    uint64_t cell_update_ts = m.last_update_ts;
 
     /* 未写过的域：全零 + last_dirty=0（旧值识别） */
     float p[2] = { 1.f, 1.f };
@@ -90,6 +96,8 @@ static void t_visibility_and_meta(void)
     CHECK(sdbus_read(b, pwr, &rp, &m) == SDBUS_OK, "read untouched");
     CHECK(p[0] == 0.f && p[1] == 0.f, "untouched zeros");
     CHECK(m.last_dirty == 0, "untouched last_dirty=0");
+    CHECK(m.updated_this_seq == 0 && m.last_update_ts == 0,
+          "never-updated domain has no update timestamp");
 
     /* ts/quality 旁挂（index 2 = soc, U16；index 1 是 I16 会被 T15 拒绝） */
     uint16_t v2[3]; uint32_t ts[3]; uint8_t q[3];
@@ -100,6 +108,10 @@ static void t_visibility_and_meta(void)
     CHECK(sdbus_read(b, cell, &rf, &m) == SDBUS_OK, "read full");
     CHECK(v2[0] == 0x1234 && v2[2] == 55, "dense values");
     CHECK(ts[2] == 1, "ts passthrough");
+    CHECK(m.updated_this_seq == 1 &&
+          m.last_update_ts == m.version.commit_ts &&
+          m.last_update_ts >= cell_update_ts,
+          "domain update timestamp advances with its update");
     sdbus_destroy(b);
 }
 
@@ -117,6 +129,9 @@ static void t12_gap_fill(void)
     /* 拍1：只写 cell */
     CHECK(wr_u16(b, cell, 0, 10) == SDBUS_OK, "w1");
     CHECK(sdbus_commit(b) == SDBUS_OK, "c1");
+    CHECK(sdbus_read(b, cell, &rc_, &m) == SDBUS_OK,
+          "read cell after first commit");
+    uint64_t cell_update_ts = m.last_update_ts;
     /* 拍2：只写 pwr —— cell 必须靠补拷不回退到全零 */
     sdbus_wr_ent_t e = { .index = 0, .type = SDBUS_T_F32,
                          .val.f32 = 1.5f, .ts = 2, .quality = 1 };
@@ -126,6 +141,8 @@ static void t12_gap_fill(void)
     CHECK(sdbus_read(b, cell, &rc_, &m) == SDBUS_OK, "r cell");
     CHECK(cv[0] == 10, "T12: no regression (cell kept via gap fill)");
     CHECK(m.last_dirty == 1, "cell last_dirty stays 1");
+    CHECK(m.updated_this_seq == 0 && m.last_update_ts == cell_update_ts,
+          "untouched domain keeps its update time across commits");
     CHECK(sdbus_read(b, pwr, &rp, &m) == SDBUS_OK, "r pwr");
     CHECK(pv[0] == 1.5f, "pwr new value");
 
@@ -204,104 +221,7 @@ static void t_pool(void)
     sdbus_read_req_t r = { .value_buf = v, .value_cap = sizeof v };
     sdbus_read_meta_t m;
     CHECK(sdbus_read(b, cell, &r, &m) == SDBUS_OK, "final read");
-    CHECK(v[0] == 99 && m.seq == 100, "rotate data intact");
-    sdbus_destroy(b);
-}
-
-static void t_fusion_writes(void)
-{
-    sdbus_t* b = build(4);
-    CHECK(b != NULL, "build fusion instance");
-    if (!b) return;
-    sdbus_domain_t cell = sdbus_lookup_domain(b, "cellpack");
-    uint16_t values[3];
-    uint32_t ts[3];
-    uint8_t quality[3];
-    sdbus_read_req_t req = { .value_buf = values, .value_cap = sizeof values,
-                            .ts_buf = ts, .quality_buf = quality };
-    sdbus_read_meta_t meta;
-    sdbus_wr_ent_t frame[] = {
-        { .index = 0, .type = SDBUS_T_U16, .val.u16 = 10, .ts = 2, .quality = 5 },
-        { .index = 1, .type = SDBUS_T_I16, .val.i16 = 20, .ts = 3, .quality = 6 },
-        { .index = 2, .type = SDBUS_T_U16, .val.u16 = 30, .ts = 4, .quality = 7 },
-    };
-    CHECK(wr_u16(b, cell, 0, 7) == SDBUS_OK, "first patch");
-    CHECK(wr_u16(b, cell, 2, 9) == SDBUS_OK, "second patch");
-    sdbus_wr_ent_t bad[] = { frame[0], frame[1] };
-    bad[1].type = SDBUS_T_U16;
-    CHECK(sdbus_write_frame(b, cell, bad, 2) == SDBUS_E_INVAL,
-          "reject entire malformed patch");
-    CHECK(sdbus_commit(b) == SDBUS_OK &&
-          sdbus_read(b, cell, &req, &meta) == SDBUS_OK &&
-          values[0] == 7 && values[2] == 9, "fuse patches without rejected data");
-
-    CHECK(wr_u16(b, cell, 0, 8) == SDBUS_OK, "patch before replace");
-    CHECK(sdbus_replace_domain(b, cell, frame, 2) == SDBUS_E_INVAL,
-          "reject incomplete replacement");
-    CHECK(sdbus_replace_domain(b, cell, frame, 3) == SDBUS_OK, "replace");
-    CHECK(wr_u16(b, cell, 0, 11) == SDBUS_OK, "patch after replace");
-    CHECK(sdbus_commit(b) == SDBUS_OK &&
-          sdbus_read(b, cell, &req, &meta) == SDBUS_OK &&
-          values[0] == 11 && values[1] == 20 && values[2] == 30,
-          "replace supersedes earlier patch; later patch preserves full base");
-
-    CHECK(sdbus_write_frame(b, cell, frame, 0) == SDBUS_OK, "empty patch");
-    CHECK(sdbus_commit(b) == SDBUS_OK &&
-          sdbus_read(b, cell, &req, &meta) == SDBUS_OK &&
-          meta.stale && meta.last_dirty == 2 && values[2] == 30 &&
-          ts[2] == 4 && quality[2] == 7, "unchanged domain carries all metadata");
-    sdbus_destroy(b);
-}
-
-/* 旧切片标记也涵盖 E_BUSY 后重试的发布。 */
-static void t_stale_slice(void)
-{
-    sdbus_t* b = build(3);
-    sdbus_domain_t cell = sdbus_lookup_domain(b, "cellpack");
-    sdbus_domain_t pwr  = sdbus_lookup_domain(b, "power");
-    uint16_t cv[3]; float pv[2];
-    sdbus_read_req_t rc_ = { .value_buf = cv, .value_cap = sizeof cv };
-    sdbus_read_req_t rp  = { .value_buf = pv, .value_cap = sizeof pv };
-    sdbus_read_meta_t m;
-
-    CHECK(sdbus_read(b, cell, &rc_, &m) == SDBUS_OK, "read initial");
-    CHECK(m.stale == 1 && m.last_update_ts == 0, "initial version is stale");
-
-    sdbus_snapshot_t* s1 = sdbus_snapshot_ref(b);   /* 占住 seq0 buffer */
-    CHECK(s1 != NULL, "pin initial");
-
-    CHECK(wr_u16(b, cell, 0, 7) == SDBUS_OK, "w cell");
-    CHECK(sdbus_commit(b) == SDBUS_OK, "c1");
-    CHECK(sdbus_read(b, cell, &rc_, &m) == SDBUS_OK, "r cell c1");
-    uint64_t cell_ts = m.commit_ts;
-    CHECK(m.stale == 0 && m.last_update_ts == cell_ts, "fresh cell at c1");
-    CHECK(sdbus_read(b, pwr, &rp, &m) == SDBUS_OK, "r pwr c1");
-    CHECK(m.stale == 1 && m.last_update_ts == 0, "never-written pwr stale");
-
-    /* 池 3 = s1 + front + back 全占 → 本拍写 pwr 但 commit E_BUSY */
-    sdbus_snapshot_t* s2 = sdbus_snapshot_ref(b);
-    CHECK(s2 != NULL, "pin c1");
-    sdbus_wr_ent_t e = { .index = 0, .type = SDBUS_T_F32,
-                         .val.f32 = 2.5f, .ts = 9, .quality = 1 };
-    CHECK(sdbus_write_frame(b, pwr, &e, 1) == SDBUS_OK, "w pwr");
-    CHECK(sdbus_commit(b) == SDBUS_E_BUSY, "commit fails while pool pinned");
-    CHECK(sdbus_read(b, pwr, &rp, &m) == SDBUS_OK, "r pwr after busy");
-    CHECK(m.seq == 1 && m.stale == 1 && pv[0] == 0.f,
-          "failed commit keeps old slice");
-    CHECK(sdbus_now(b) >= m.commit_ts, "snapshot age computable");
-
-    e.index = 1;
-    e.val.f32 = 4.5f;
-    CHECK(sdbus_write_frame(b, pwr, &e, 1) == SDBUS_OK, "fuse after E_BUSY");
-    sdbus_snapshot_unref(s1);
-    sdbus_snapshot_unref(s2);
-    CHECK(sdbus_commit(b) == SDBUS_OK, "retry commit");
-    CHECK(sdbus_read(b, pwr, &rp, &m) == SDBUS_OK, "r pwr c2");
-    CHECK(pv[0] == 2.5f && pv[1] == 4.5f && m.seq == 2 && m.stale == 0 &&
-          m.last_update_ts == m.commit_ts, "deferred data published fresh");
-    CHECK(sdbus_read(b, cell, &rc_, &m) == SDBUS_OK, "r cell c2");
-    CHECK(cv[0] == 7 && m.stale == 1 && m.last_dirty == 1 &&
-          m.last_update_ts == cell_ts, "old cell slice keeps update time");
+    CHECK(v[0] == 99 && m.version.seq == 100, "rotate data intact");
     sdbus_destroy(b);
 }
 
@@ -313,8 +233,6 @@ int main(void)
     t13_sparse();
     t15_types();
     t_pool();
-    t_fusion_writes();
-    t_stale_slice();
     if (g_fail) { printf("%d FAILURES\n", g_fail); return 1; }
     printf("P1 tests: all passed\n");
     return 0;

@@ -1,0 +1,193 @@
+/* SDBus Core — 订阅与 poll（spec 05 §3）
+ *
+ * 复用现有快照池与 pin 协议（reader.c 助手）：poll 先 pin 一个当前
+ * 快照，再用**这个版本**判定到期与域更新状态并交付。无结果或校验
+ * 失败不推进游标；成功交付（last_seq 推进）只发生在 pin 之后。
+ *
+ * 订阅对象在调用方存储（零堆分配），Core 不建订阅者列表——commit
+ * 因此保持 O(1)，永不遍历订阅者（spec 05 §5）。 */
+#include "sdbus_internal.h"
+#include <string.h>
+
+#define SDBUS_SUB_MAGIC UINT32_C(0x53554200)   /* 'SUB\0' */
+
+/* ---- 建立订阅（RUN 生命周期内；spec 05 §3）---- */
+sdbus_status_t sdbus_sub_init(sdbus_t* bus, sdbus_sub_t* sub,
+                              const uint8_t* interest,
+                              sdbus_sub_mode_t mode, uint32_t every_n)
+{
+    if (!bus || bus->magic != SDBUS_BUS_MAGIC || !sub) return SDBUS_E_INVAL;
+    if (sdbus_a_load_acq32(&bus->state) != SDBUS_S_RUN) return SDBUS_E_NOTRUN;
+    if (mode != SDBUS_SUB_UPDATES && mode != SDBUS_SUB_PERIODIC)
+        return SDBUS_E_INVAL;
+    if (mode == SDBUS_SUB_PERIODIC && every_n == 0) return SDBUS_E_INVAL;
+
+    /* 清零后填：订阅绑定本代 RUN；游标不跨 re-freeze 使用（poll 时代数
+     * 失配即 E_INVAL）
+     * base/last_seq = 当前发布版本；**不隐式交付当前版本**——要初始
+     * 全量的调用方在建游标时读同一基准（spec 05 §3 counterpart） */
+    memset(sub, 0, sizeof *sub);
+    for (size_t i = 0; i < bus->n_domains; i++) {
+        uint8_t v = interest ? interest[i] : 1;
+        if (v > 1) return SDBUS_E_INVAL;
+        sub->interest[i] = v;
+        if (v) sub->n_interest++;
+    }
+
+    /* 用当前 front 的 seq 做基准。front 在 RUN 态必有发布版本
+     * （pool_init/reset 首部发布 seq=0），acquire 读与 state 检查
+     * 建 happens-before */
+    sdbuf_t* f = (sdbuf_t*)sdbus_a_load_acq_ptr(&bus->front);
+    sub->base_seq  = f->seq;
+    sub->last_seq  = f->seq;
+    sub->mode      = (uint8_t)mode;
+    sub->every_n   = every_n;
+    sub->owner_bus = bus;
+    sub->owner_gen = bus->pub_gen;
+    sub->magic     = SDBUS_SUB_MAGIC;
+    return SDBUS_OK;
+}
+
+/* ---- 入口契约：bus 活 + RUN + 订阅属本代（spec 05 §3）---- */
+static sdbus_status_t poll_entry(sdbus_t* bus, const sdbus_sub_t* sub)
+{
+    if (!bus || bus->magic != SDBUS_BUS_MAGIC) return SDBUS_E_INVAL;
+    if (sdbus_a_load_acq32(&bus->state) != SDBUS_S_RUN) return SDBUS_E_NOTRUN;
+    if (!sub || sub->magic != SDBUS_SUB_MAGIC) return SDBUS_E_INVAL;
+    /* 跨生命周期旧订阅：游标不跨代使用，fail-fast */
+    if (sub->owner_bus != (void*)bus || sub->owner_gen != bus->pub_gen)
+        return SDBUS_E_INVAL;
+    return SDBUS_OK;
+}
+
+static int has_changes(const sdbus_t* bus, const sdbus_sub_t* sub,
+                       const sdbuf_t* b)
+{
+    const uint64_t* ds = SDBUF_DSEQ(b, bus->data_size);
+    for (size_t i = 0; i < bus->n_domains; i++)
+        if (sub->interest[i] && ds[i] > sub->last_seq)
+            return 1;
+    return 0;
+}
+
+/* pin 后统一判定到期，并写入 poll 级元数据 */
+static int judge_due(sdbus_t* bus, sdbus_sub_t* sub, sdbuf_t* b,
+                     sdbus_poll_meta_t* meta /* 可 NULL */)
+{
+    int changed = has_changes(bus, sub, b);
+    int due;
+    uint64_t skipped = 0;
+
+    if (sub->mode == SDBUS_SUB_UPDATES) {
+        due = changed;                      /* 不比较值，同值写入也是更新 */
+        if (due) skipped = b->seq - sub->last_seq - 1;
+    } else {
+        /* 周期相位以 base_seq 为原点（订阅建立时的版本），整数除法 */
+        uint64_t q_now  = (b->seq - sub->base_seq) / sub->every_n;
+        uint64_t q_last = (sub->last_seq - sub->base_seq) / sub->every_n;
+        due = (q_now > q_last);             /* 关注域未更新也交付 */
+        if (due) skipped = q_now - q_last - 1;
+    }
+
+    if (meta) {
+        memset(meta, 0, sizeof *meta);
+        meta->version.seq       = b->seq;
+        meta->version.commit_ts = b->commit_ts;
+        meta->delivered = due ? 1u : 0u;
+        if (due) meta->skipped = skipped;
+    }
+    return due;
+}
+
+/* ---- 复制式交付 ---- */
+sdbus_status_t sdbus_poll_copy(sdbus_t* bus, sdbus_sub_t* sub,
+                               sdbus_poll_ent_t* ents, size_t n,
+                               sdbus_poll_meta_t* meta)
+{
+    sdbus_status_t rc = poll_entry(bus, sub);
+    if (rc) return rc;
+
+    /* 参数校验全部先于 pin：E_INVAL/E_RANGE 零副作用（与 commit 的
+     * E_BUSY 零副作用同一纪律——游标与后台都不动） */
+    if (n && !ents) return SDBUS_E_INVAL;
+    for (size_t k = 0; k < n; k++) {
+        sdbus_domain_t dom = ents[k].dom;
+        rc = sdbus_domain_check(bus, dom, SDBUS_S_RUN);
+        if (rc) return rc;
+        if (!sub->interest[dom->id]) return SDBUS_E_INVAL;
+        const sdbus_read_req_t* rq = &ents[k].req;
+        if (!rq->value_buf || rq->value_cap < dom->region.value_size)
+            return SDBUS_E_INVAL;
+    }
+
+    uint32_t retries = 0;
+    sdbuf_t* b = sdbus_core_pin(bus, &retries);
+    if (!b) return SDBUS_E_NOTRUN;          /* pin 期间被 deactivate（§7a） */
+
+    const uint64_t* ds = SDBUF_DSEQ(b, bus->data_size);
+    for (size_t k = 0; k < n; k++)
+        ents[k].changed = (uint8_t)(ds[ents[k].dom->id] > sub->last_seq);
+
+    int due = judge_due(bus, sub, b, meta);
+    if (!due) { sdbus_core_unpin(b); return SDBUS_OK; }   /* 游标不动 */
+
+    /* 交付 = 关注域从同一次 pin 的版本拷出（版本一致；不补发中间版本），
+     * 拷出不可能失败（容量已校验）→ 成功交付推进 last_seq */
+    for (size_t k = 0; k < n; k++)
+        sdbus_core_copy_out(bus, ents[k].dom, b, &ents[k].req, NULL);
+    sub->last_seq = b->seq;
+    sdbus_core_unpin(b);
+    return SDBUS_OK;
+}
+
+/* ---- 只读借用交付（作用域回调，方案 A 2026-12-06）：pin 在本次
+ * 调用内闭环，借用存活期被 API 形状钉死，不产生句柄、无长持口子 ---- */
+sdbus_status_t sdbus_poll_view(sdbus_t* bus, sdbus_sub_t* sub,
+                               sdbus_view_fn fn, void* udata,
+                               sdbus_poll_meta_t* meta)
+{
+    sdbus_status_t rc = poll_entry(bus, sub);
+    if (rc) return rc;
+    if (!fn) return SDBUS_E_INVAL;
+
+    uint32_t retries = 0;
+    sdbuf_t* b = sdbus_core_pin(bus, &retries);
+    if (!b) return SDBUS_E_NOTRUN;          /* pin 期间被 deactivate（§7a） */
+
+    int due = judge_due(bus, sub, b, meta);
+    if (!due) { sdbus_core_unpin(b); return SDBUS_OK; }   /* 游标不动 */
+
+    /* 逐关注域回调：交付该版本内本域的只读视图 sdbus_view_t（版本
+     * 一致；未更新的域照常交付，updated_this_seq 与 changed 分别表示
+     * 本版本内更新与上次交付以来的更新）。
+     * 回调内只应做纯内存操作（现场编码/复制）；回调返回后立即
+     * 解 pin——借用不可越出本函数（spec 05 §3） */
+    const uint64_t* ds = SDBUF_DSEQ(b, bus->data_size);
+    for (size_t i = 0; i < bus->n_domains; i++) {
+        if (!sub->interest[i]) continue;
+        sdbus_domain_t dom = &bus->domains[i];
+
+        sdbus_view_t vw;
+        vw.dom        = dom;
+        vw.version.seq       = b->seq;
+        vw.version.commit_ts = b->commit_ts;
+        vw.value_buf  = b->data + dom->region.value_off;
+        vw.ts         = (const uint32_t*)(b->data + dom->region.ts_off);
+        vw.quality    = b->data + dom->region.quality_off;
+        vw.n_points   = dom->n_points;
+        vw.updated_this_seq =
+            (uint8_t)(b->seq != 0 && ds[i] == b->seq);
+        vw.changed = (uint8_t)(ds[i] > sub->last_seq);
+
+        /* worst_quality = 本切片最差点质量。 */
+        uint8_t worst = 0xFFu;
+        for (uint32_t j = 0; j < vw.n_points; j++)
+            if (vw.quality[j] < worst) worst = vw.quality[j];
+        vw.worst_quality = worst;
+
+        fn(&vw, udata);
+    }
+    sub->last_seq = b->seq;
+    sdbus_core_unpin(b);
+    return SDBUS_OK;
+}

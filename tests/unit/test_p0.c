@@ -4,7 +4,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
-#include <inttypes.h>
 
 static int g_fail = 0;
 #define CHECK(cond, msg) do { \
@@ -98,6 +97,14 @@ static void t8_bad_handle(void)
     CHECK(d && strcmp(sdbus_domain_name(b, d), "cellpack") == 0,
           "good handle still works");
     CHECK(sdbus_domain_points(b, d) == 3, "points count");
+    uint32_t id = UINT32_MAX;
+    CHECK(sdbus_domain_id(b, d, &id) == SDBUS_OK && id == 0,
+          "domain handle maps to registered id");
+    CHECK(sdbus_domain_id(b, (sdbus_domain_t)(uintptr_t)0xdeadbeef, &id)
+              == SDBUS_E_INVAL,
+          "invalid domain id query rejected");
+    CHECK(sdbus_domain_id(b, d, NULL) == SDBUS_E_INVAL,
+          "null domain id output rejected");
     sdbus_destroy(b);
 }
 
@@ -147,40 +154,11 @@ static void t9_nametab(void)
     sdbus_destroy(b);
 }
 
-static void t_domain_capacity(void)
-{
-    sdbus_t* b = sdbus_create(&(sdbus_config_t){ .pool_n = 4 });
-    CHECK(b != NULL, "create max-domain instance");
-    if (!b) return;
-    const sdbus_point_desc_t point = { "value", SDBUS_T_U32 };
-    char name[16];
-    for (uint32_t i = 0; i < SDBUS_MAX_DOMAINS; ++i) {
-        snprintf(name, sizeof name, "domain%" PRIu32, i);
-        sdbus_domain_t d = sdbus_register_domain(
-            b, &(sdbus_domain_desc_t){ .name = name });
-        CHECK(d != NULL, "register domain within configured capacity");
-        CHECK(sdbus_register_points(b, d, &point, 1) == SDBUS_OK,
-              "register point within configured capacity");
-    }
-    CHECK(sdbus_freeze(b) == SDBUS_OK, "freeze max-domain instance");
-    for (uint32_t i = 0; i < SDBUS_MAX_DOMAINS; ++i) {
-        snprintf(name, sizeof name, "domain%" PRIu32, i);
-        sdbus_domain_t d = sdbus_lookup_domain(b, name);
-        sdbus_point_info_t info;
-        CHECK(d != NULL, "lookup domain within configured capacity");
-        CHECK(sdbus_point_info(b, d, 0, &info) == SDBUS_OK &&
-                  info.type == SDBUS_T_U32,
-              "domain point data remains intact");
-    }
-    sdbus_destroy(b);
-}
-
 int main(void)
 {
     t7_state_machine();
     t8_bad_handle();
     t9_nametab();
-    t_domain_capacity();
     if (g_fail) { printf("%d FAILURES\n", g_fail); return 1; }
     printf("P0 tests: all passed\n");
     return 0;

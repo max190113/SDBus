@@ -21,8 +21,7 @@ SDBus/
 │       ├── sdbus_plat.h         #   port 契约：原子/屏障/拷贝/ts 源/分配钩子
 │       ├── plat_default.c       #   correct-but-slow 默认实现（weak 覆盖位）
 │       ├── plat_c11.c           #   C11 stdatomic（Linux x86-64 / ARM64）
-│       ├── sdbus_atomic.h       #   原子窄接口：C11 / SDBUS_PORT_SINGLE_CORE 两形态
-│       └── plat_mcu.c           #   单核 port：静态 arena（ISR 安全）+ SysTick 时钟
+│       └── plat_mcu.c           #   单核降级：原子=普通变量+编译器屏障
 ├── tests/
 │   ├── unit/                    #   T7 T8 T9 T15 T18（无并发依赖）
 │   ├── concurrency/             #   T1~T6 T10 T16 T17（TSan/ASan/UBSan CI）
@@ -98,23 +97,23 @@ sequenceDiagram
     participant BK as back buffer
     participant FT as front（原子）
 
-    H->>D: write_frame / replace_domain
-    D->>D: 校验完整批次
-    alt 局部写入且首次写、底版落后
+    H->>D: write_frame(dom, ents, n)
+    D->>D: last_dirty[dom] > back.valid_thru ?
+    alt 隔拍后首次写该域
         D->>BK: 从 front 补拷同域区段（还原最新底版）
     end
-    D->>BK: 写值区 + ts[]/quality[]
-    Note over D: 非空写入标记 dirty[dom] = 1
+    D->>BK: 写值区 + ts[]/quality[]（逐条校验 index/类型）
+    Note over D: last_dirty[dom] = seq+1；dirty[dom] = 1
 
     H->>D: commit()
-    D->>D: 池扫描选新 back（refcnt==0 且 ≠front、≠back）
+    D->>BK: 补拷缺口域（last_dirty>valid_thru 且 未写本拍）
+    D->>D: seq=++seq_gen；valid_thru=seq；commit_ts=now
+    D->>BK: epoch+1（release）
+    D->>FT: exchange(front=old_back→back)（release）
+    D->>D: 池扫描选新 back（refcnt==0 且 ≠front）
     alt 池尽
         D-->>H: E_BUSY（fail-fast，宿主定重试）
     else 成功
-        D->>BK: 补拷缺口域（last_dirty>valid_thru 且 未写本拍）
-        D->>BK: 定稿 seq、时间戳与域更新元数据
-        D->>BK: epoch+1（release）
-        D->>FT: 发布当前 back（release）
         D-->>H: OK
     end
 ```

@@ -191,6 +191,7 @@ sdbus_status_t sdbus_freeze(sdbus_t* bus)
 
     /* 建池/布局完成。RUN 发布 release：与读者 acquire 读建可见性链 ——
      * 看到 RUN 即能安全读 domains 布局与已发布 front（内含池发布） */
+    bus->pub_gen++;
     sdbus_a_store_rel32(&bus->state, SDBUS_S_RUN);
     return SDBUS_OK;
 }
@@ -266,6 +267,7 @@ sdbus_status_t sdbus_freeze_static(sdbus_t* bus, const sdbus_layout_t* lay)
     else           rc = sdbus_pool_init(bus);
     if (rc) return rc;
 
+    bus->pub_gen++;
     sdbus_a_store_rel32(&bus->state, SDBUS_S_RUN);
     return SDBUS_OK;
 }

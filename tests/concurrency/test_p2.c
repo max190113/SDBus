@@ -150,7 +150,7 @@ static void t4_rotation(void)
     sdbus_read_req_t rq = { .value_buf = v, .value_cap = sizeof v };
     sdbus_read_meta_t m;
     CHECK(sdbus_read(b, cell, &rq, &m) == SDBUS_OK, "T4 read");
-    CHECK(v[0] == 49 && m.seq == 50, "T4 data/seq intact after cycles");
+    CHECK(v[0] == 49 && m.version.seq == 50, "T4 data/seq intact after cycles");
     sdbus_destroy(b);
 }
 
@@ -175,10 +175,10 @@ static void t5_cross_frame(void)
     for (int i = 0; i < 5; i++) {
         CHECK(sdbus_snapshot_read(s, cell, &rq, &m) == SDBUS_OK, "T5 snap");
         CHECK(v[0] == 100, "T5 snapshot value frozen");
-        CHECK(m.seq == 1, "T5 snapshot seq frozen");
+        CHECK(m.version.seq == 1, "T5 snapshot seq frozen");
     }
     CHECK(sdbus_read(b, cell, &rq, &m) == SDBUS_OK, "T5 live read");
-    CHECK(v[0] == 209 && m.seq == 11, "T5 live sees latest");
+    CHECK(v[0] == 209 && m.version.seq == 11, "T5 live sees latest");
     sdbus_snapshot_unref(s);
     sdbus_destroy(b);
 }
@@ -203,14 +203,15 @@ static void t6_busy(void)
     CHECK(sdbus_commit(b) == SDBUS_OK, "T6 c2 uses spare slot");
     uint64_t seq_before = 0;
     CHECK(sdbus_read(b, cell, &rq, &m) == SDBUS_OK, "T6 pre read");
-    seq_before = m.seq;
+    seq_before = m.version.seq;
     CHECK(v[0] == 8, "T6 c2 published");
 
     wr_u16(b, cell, 0, 9);
     CHECK(sdbus_commit(b) == SDBUS_E_BUSY, "T6 pool exhausted");
     /* E_BUSY 零副作用：版本未发布、pending 未生效 */
     CHECK(sdbus_read(b, cell, &rq, &m) == SDBUS_OK, "T6 read after busy");
-    CHECK(m.seq == seq_before && v[0] == 8, "T6 EBUSY published nothing");
+    CHECK(m.version.seq == seq_before && v[0] == 8,
+          "T6 EBUSY published nothing");
 
     sdbus_snapshot_unref(s);
     CHECK(sdbus_commit(b) == SDBUS_OK, "T6 commit resumes after unref");
@@ -240,7 +241,7 @@ static void t14_dseq(void)
 
     CHECK(sdbus_snapshot_read(s, cell, &rq, &sm) == SDBUS_OK, "T14 snap read");
     CHECK(v[0] == 10, "T14 snapshot old value");
-    CHECK(sm.seq == 1, "T14 snapshot old seq");
+    CHECK(sm.version.seq == 1, "T14 snapshot old seq");
     CHECK(sm.last_dirty == 1, "T14 snapshot dseq==1 (old freshness)");
 
     CHECK(sdbus_read(b, cell, &rq, &m) == SDBUS_OK, "T14 live read");
@@ -321,7 +322,7 @@ static void t1_no_tearing(void)
     sdbus_read_req_t rq = { .value_buf = v, .value_cap = sizeof v };
     sdbus_read_meta_t m;
     CHECK(sdbus_read(b, d, &rq, &m) == SDBUS_OK, "T1 final read");
-    CHECK(m.seq == NFRAMES, "T1 all frames committed");
+    CHECK(m.version.seq == NFRAMES, "T1 all frames committed");
     sdbus_destroy(b);
 }
 
@@ -380,7 +381,7 @@ static void t10_disjoint(void)
         uint16_t want = (uint16_t)(10 * i + NROUNDS - 1);
         for (int k = 0; k < NCANARY; k++)
             CHECK(v[k] == want, "T10 disjoint domain isolated");
-        CHECK(m.last_dirty == (uint32_t)NROUNDS, "T10 dseq per-domain");
+        CHECK(m.last_dirty == (uint64_t)NROUNDS, "T10 dseq per-domain");
     }
     sdbus_destroy(b);
 }
