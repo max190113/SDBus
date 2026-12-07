@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: ["**"]    # 全分支触发：feature 分支每次 push 也跑单测门禁
   pull_request:
 
 concurrency:
