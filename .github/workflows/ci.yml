@@ -66,4 +66,14 @@ jobs:
         working-directory: build-arm
         env:
           ASAN_OPTIONS: detect_leaks=0
-        run: ctest --output-on-failure
+        run: |
+          set -o pipefail
+          ctest --output-on-failure 2>&1 | tee test.log
+          st=${PIPESTATUS[0]}
+          if [ "$st" -ne 0 ]; then
+            echo "## ctest exit $st — first run" >> "$GITHUB_STEP_SUMMARY"
+            grep -E "FAILED|Failed|passed|ASAN|qemu" test.log | tail -40 >> "$GITHUB_STEP_SUMMARY" || true
+            echo "## rerun --rerun-failed" >> "$GITHUB_STEP_SUMMARY"
+            ctest --rerun-failed --output-on-failure 2>&1 | tee rerun.log | tail -40 >> "$GITHUB_STEP_SUMMARY" || true
+            exit "$st"
+          fi
