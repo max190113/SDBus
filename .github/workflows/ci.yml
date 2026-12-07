@@ -29,11 +29,12 @@ jobs:
         working-directory: build
         run: |
           set -o pipefail
-          setarch "$(uname -m)" -R ctest --output-on-failure 2>&1 | tee host.log
+          setarch "$(uname -m)" -R ctest --output-on-failure 2>&1 | tee host.log || true
           st=${PIPESTATUS[0]}
+          echo "ctest exit=$st" >> "$GITHUB_STEP_SUMMARY"
+          tail -150 host.log >> "$GITHUB_STEP_SUMMARY"
           if [ "$st" -ne 0 ]; then
-            tail -150 host.log >> "$GITHUB_STEP_SUMMARY"
-            grep -E "Failed|FAILED|error|Assertion|abort" host.log | head -9 | sed 's/.*::error:://' | while IFS= read -r l; do echo "::error::${l:0:180}"; done
+            grep -aE "Failed|FAILED|error|Assertion|abort|Segmen|signal|ASAN|No tests" host.log | head -9 | while IFS= read -r l; do echo "::error::${l:0:150}"; done || true
             exit "$st"
           fi
 
@@ -44,11 +45,12 @@ jobs:
           cmake -S . -B build-mcu -DSDBUS_PLAT=mcu > /dev/null
           cmake --build build-mcu -j"$(nproc)" > /dev/null
           cd build-mcu
-          setarch "$(uname -m)" -R ctest --output-on-failure 2>&1 | tee mcu.log
+          setarch "$(uname -m)" -R ctest --output-on-failure 2>&1 | tee mcu.log || true
           st=${PIPESTATUS[0]}
+          echo "mcu ctest exit=$st" >> "$GITHUB_STEP_SUMMARY"
+          tail -150 mcu.log >> "$GITHUB_STEP_SUMMARY"
           if [ "$st" -ne 0 ]; then
-            tail -150 mcu.log >> "$GITHUB_STEP_SUMMARY"
-            grep -E "Failed|FAILED|error|Assertion|abort" mcu.log | head -9 | while IFS= read -r l; do echo "::error::${l:0:180}"; done
+            grep -aE "Failed|FAILED|error|Assertion|abort|Segmen|signal|ASAN|No tests" mcu.log | head -9 | while IFS= read -r l; do echo "::error::${l:0:150}"; done || true
             exit "$st"
           fi
 
@@ -84,13 +86,13 @@ jobs:
           ASAN_OPTIONS: detect_leaks=0
         run: |
           set -o pipefail
-          ctest --output-on-failure 2>&1 | tee test.log
+          ctest --output-on-failure 2>&1 | tee test.log || true
           st=${PIPESTATUS[0]}
+          echo "arm ctest exit=$st" >> "$GITHUB_STEP_SUMMARY"
+          tail -150 test.log >> "$GITHUB_STEP_SUMMARY"
           if [ "$st" -ne 0 ]; then
-            echo "## ctest exit $st — first run" >> "$GITHUB_STEP_SUMMARY"
-            tail -150 test.log >> "$GITHUB_STEP_SUMMARY"
-            grep -E "Failed|FAILED|error|Assertion|abort" test.log | head -9 | while IFS= read -r l; do echo "::error::${l:0:180}"; done
+            grep -aE "Failed|FAILED|error|Assertion|abort|Segmen|signal|ASAN|No tests" test.log | head -9 | while IFS= read -r l; do echo "::error::${l:0:150}"; done || true
             echo "## rerun --rerun-failed" >> "$GITHUB_STEP_SUMMARY"
-            ctest --rerun-failed --output-on-failure 2>&1 | tee rerun.log | tail -40 >> "$GITHUB_STEP_SUMMARY" || true
+            ctest --rerun-failed --output-on-failure 2>&1 | tail -60 >> "$GITHUB_STEP_SUMMARY" || true
             exit "$st"
           fi
