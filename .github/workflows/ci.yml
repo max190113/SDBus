@@ -33,6 +33,7 @@ jobs:
           st=${PIPESTATUS[0]}
           if [ "$st" -ne 0 ]; then
             tail -150 host.log >> "$GITHUB_STEP_SUMMARY"
+            grep -E "Failed|FAILED|error|Assertion|abort" host.log | head -9 | sed 's/.*::error:://' | while IFS= read -r l; do echo "::error::${l:0:180}"; done
             exit "$st"
           fi
 
@@ -47,6 +48,7 @@ jobs:
           st=${PIPESTATUS[0]}
           if [ "$st" -ne 0 ]; then
             tail -150 mcu.log >> "$GITHUB_STEP_SUMMARY"
+            grep -E "Failed|FAILED|error|Assertion|abort" mcu.log | head -9 | while IFS= read -r l; do echo "::error::${l:0:180}"; done
             exit "$st"
           fi
 
@@ -86,7 +88,8 @@ jobs:
           st=${PIPESTATUS[0]}
           if [ "$st" -ne 0 ]; then
             echo "## ctest exit $st — first run" >> "$GITHUB_STEP_SUMMARY"
-            grep -E "FAILED|Failed|passed|ASAN|qemu" test.log | tail -40 >> "$GITHUB_STEP_SUMMARY" || true
+            tail -150 test.log >> "$GITHUB_STEP_SUMMARY"
+            grep -E "Failed|FAILED|error|Assertion|abort" test.log | head -9 | while IFS= read -r l; do echo "::error::${l:0:180}"; done
             echo "## rerun --rerun-failed" >> "$GITHUB_STEP_SUMMARY"
             ctest --rerun-failed --output-on-failure 2>&1 | tee rerun.log | tail -40 >> "$GITHUB_STEP_SUMMARY" || true
             exit "$st"
