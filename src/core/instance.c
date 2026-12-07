@@ -9,6 +9,9 @@ sdbus_t* sdbus_create(const sdbus_config_t* cfg)
     if (!cfg) return NULL;
     if (cfg->ts_unit != SDBUS_TS_US && cfg->ts_unit != SDBUS_TS_MS)
         return NULL;
+    /* 池下界 3（front+back+回收槽，见 pool_init）：配置错误在
+     * create 入口即拒绝（§1.3 fail-fast），不延迟到 freeze */
+    if (cfg->pool_n && cfg->pool_n < 3) return NULL;
 
     sdbus_t* bus = (sdbus_t*)sdbus_plat_alloc(sizeof *bus, 0);
     if (!bus) return NULL;
@@ -17,6 +20,9 @@ sdbus_t* sdbus_create(const sdbus_config_t* cfg)
     bus->magic       = SDBUS_BUS_MAGIC;
     atomic_init(&bus->state, SDBUS_S_BUILD);
     atomic_init(&bus->n_retries, 0);
+    /* MCU 兼容：u64 计数初始化走 port 层 store（MCU 无 64bit 原子指令） */
+    sdbus_a_store_rlx64(&bus->n_commits, 0);
+    atomic_init(&bus->n_busy, 0);
     bus->ts_unit     = cfg->ts_unit;
     bus->pool_n_cfg  = cfg->pool_n ? cfg->pool_n : SDBUS_POOL_N;
 

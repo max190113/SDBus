@@ -19,3 +19,6 @@ __pycache__/
 *.swp
 *~
 .DS_Store
+
+# 本地审查记录
+docs/api-review.md

@@ -29,7 +29,15 @@ sdbus_register_points(bus, d, pts, 1);
 sdbus_freeze(bus);                       /* -> RUN, read from any thread */
 ```
 
-Full API: [`include/sdbus/sdbus.h`](include/sdbus/sdbus.h).
+Use [`<sdbus/sdbus.h>`](include/sdbus/sdbus.h) for the core API (schema,
+lifecycle, reads, writes, and snapshots). For subscriptions and diagnostics,
+include [`<sdbus/sdbus_ext.h>`](include/sdbus/sdbus_ext.h) instead; it includes
+the core header and uses the same library.
+
+The [in-process example](examples/simple) (see its
+[README](examples/simple/README.md)) also shows a device adapter
+subscribing to a desired value and the host publishing the measured value
+back to a separate domain. Run it with `ctest --test-dir build -R '^example$' -V`.
 
 ## Build & test
 
@@ -58,12 +66,12 @@ TSan is exercised by a standalone clang script (Ubuntu's gcc-9 lacks
 
 | Path | Contents |
 |---|---|
-| `include/sdbus/` | public API (single header) |
+| `include/sdbus/` | public API (core and extension headers) |
 | `src/core/` | state machine / layout / pool / read-write / metrics |
 | `src/platform/` | porting layer: allocation hooks + narrow atomic interface |
 | `tools/gen_binding.py` | point tables (JSON/YAML) -> `const` layout tables + typed accessors |
 | `tests/` | p0…p4s (unit / concurrency / whitebox), TSan case |
-| `examples/` | `simple.c` (in-process), `rtdb_proto/` (cross-process mmap prototype) |
+| `examples/` | [simple/](examples/README.md) (in-process), [rtdb_proto/](examples/README.md) (cross-process mmap prototype) |
 | `scripts/` | TSan runner, static/dynamic size comparison |
 | `docs/spec/` | specs 00–04 — decisions and rationale (in Chinese) |
 | `docs/testing.md` | build/test operations manual (in Chinese) |

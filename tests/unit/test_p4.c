@@ -2,7 +2,7 @@
  * T19 核心：同一份点表，动态 freeze 现算布局 == freeze_static 装生成表，
  * 逐字段相等。生成端基准 = tools/gen_binding.py 的 compute_layout 翻译，
  * 两侧实现一旦漂移，这里当场失败（生成器 bug 不流到现场）。 */
-#include <sdbus/sdbus.h>
+#include <sdbus/sdbus_ext.h>
 #include "sdbus_internal.h"
 #include "demo_schema.h"
 #include <stdio.h>

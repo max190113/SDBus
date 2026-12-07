@@ -1,8 +1,8 @@
 /* SDBus Core — 只读查询与观测（spec 02 §6）
  * 内省 API（F5）P0 即真实实现：gen_binding 的生成依据，T18 钉死。 */
+#include <sdbus/sdbus_ext.h>
 #include "sdbus_internal.h"
 #include <string.h>
-#include <stdio.h>
 
 const char* sdbus_domain_name(sdbus_t* bus, sdbus_domain_t dom)
 {
@@ -78,33 +78,44 @@ void sdbus_get_stats(sdbus_t* bus, sdbus_stats_t* out)
     memset(out, 0, sizeof *out);
     if (!bus || bus->magic != SDBUS_BUS_MAGIC) return;
 
-    sdbuf_t* f = bus->pool
-        ? (sdbuf_t*)sdbus_a_load_acq_ptr(&bus->front) : NULL;
-    if (f) out->front_seq = f->seq;
-    out->commits = bus->n_commits;
-    out->busy    = bus->n_busy;
-    out->retries = sdbus_a_load_rlx32(&bus->n_retries);
-
     if (!bus->pool) return;         /* BUILD 态（未 freeze）：池未建 */
 
-    /* pinned / pinned_gap（spec 02 §5.6 RocksDB 吸收）：被 pin 的
-     * buffer 不会被选作 back 重写，seq 已冻结，直接读安全；
+    /* front 经 pin 协议读（§7.1 修复）：refcnt 挡住回收 + 与发布
+     * release 链建立 happens-before，seq 读无竞争；计数器全
+     * relaxed 原子 —— “任意线程”契约下与并发 commit 无数据竞争 */
+    uint32_t retries = 0;
+    sdbuf_t* f = sdbus_core_pin(bus, &retries);
+    if (!f) return;                 /* pin 期间 deactivate：全零输出 */
+
+    out->front_seq = sdbus_a_load_rlx64(&f->seq);
+    out->commits   = sdbus_a_load_rlx64(&bus->n_commits);
+    out->busy      = sdbus_a_load_rlx32(&bus->n_busy);
+    out->retries   = sdbus_a_load_rlx32(&bus->n_retries);
+    sdbus_core_unpin(f);
+
+    /* pinned / pinned_gap（spec 02 §5.6 RocksDB 吸收）：注意
+     * 「读到 refcnt>0 后持有者可能已 unpin、写者可能已把该 buffer
+     * 选作新 back 并覆写 seq」—— TOCTOU 窗口，故 seq 为共享原子，
+     * 此处 rlx 读；读到旧值/新值都只是瞬时噪声，min 语义不变；
      * gap 持续单调增长 = 忘 unref 的泄漏信号 */
     int have_pin = 0; uint64_t min_pin = 0;
     for (uint32_t i = 0; i < bus->pool_n_cfg; i++) {
         sdbuf_t* p = bus->pool[i];
         if (sdbus_a_load_acq32(&p->refcnt) > 0) {
             out->pinned++;
-            if (!have_pin || p->seq < min_pin)
-                { min_pin = p->seq; have_pin = 1; }
+            uint64_t s = sdbus_a_load_rlx64(&p->seq);
+            if (!have_pin || s < min_pin)
+                { min_pin = s; have_pin = 1; }
         }
     }
     if (have_pin) out->pinned_gap = out->front_seq - min_pin;
 
-    /* free：与 commit 候选判定同式（排除 front/back，§5.4 两排除） */
+    /* free：与 commit 候选判定同式（排除 front/back，§5.4 两排除）。
+     * back 与并发 commit 的切换竞争 → 原子读（§7.1） */
+    sdbuf_t* back = (sdbuf_t*)sdbus_a_load_rlx_ptr(&bus->back);
     for (uint32_t i = 0; i < bus->pool_n_cfg; i++) {
         sdbuf_t* p = bus->pool[i];
-        if (p != bus->back && p != f &&
+        if (p != back && p != f &&
             sdbus_a_load_acq32(&p->refcnt) == 0)
             out->free++;
     }
@@ -170,7 +181,7 @@ void sdbus_dump(sdbus_t* bus, FILE* fp)
     uint32_t s = sdbus_a_load_acq32(&bus->state);
     fprintf(fp, "sdbus %p state=%s domains=%zu data_size=%zu pool_n=%u\n",
             (void*)bus, k_st[s <= SDBUS_S_DEAD ? s : 2],
-            bus->n_domains, bus->data_size, bus->pool_n_cfg);
+            bus->n_domains, bus->data_size, (unsigned)bus->pool_n_cfg);
 
     sdbus_stats_t st;
     sdbus_get_stats(bus, &st);
@@ -178,8 +189,9 @@ void sdbus_dump(sdbus_t* bus, FILE* fp)
         "  front_seq=%llu commits=%llu busy=%u retries=%u"
         " pinned=%u free=%u pinned_gap=%llu\n",
         (unsigned long long)st.front_seq,
-        (unsigned long long)st.commits, st.busy, st.retries,
-        st.pinned, st.free, (unsigned long long)st.pinned_gap);
+        (unsigned long long)st.commits, (unsigned)st.busy,
+        (unsigned)st.retries, (unsigned)st.pinned, (unsigned)st.free,
+        (unsigned long long)st.pinned_gap);
 
     if (bus->pool)
         for (uint32_t i = 0; i < bus->pool_n_cfg; i++) {
@@ -187,9 +199,10 @@ void sdbus_dump(sdbus_t* bus, FILE* fp)
             fprintf(fp,
                 "  buf[%u] magic=%08x refcnt=%u epoch=%u seq=%llu"
                 " valid_thru=%llu\n",
-                i, p->magic, sdbus_a_load_acq32(&p->refcnt),
-                sdbus_a_load_rlx32(&p->epoch),
-                (unsigned long long)p->seq,
+                (unsigned)i, (unsigned)p->magic,
+                (unsigned)sdbus_a_load_acq32(&p->refcnt),
+                (unsigned)sdbus_a_load_rlx32(&p->epoch),
+                (unsigned long long)sdbus_a_load_rlx64(&p->seq),
                 (unsigned long long)p->valid_thru);
         }
 
@@ -198,7 +211,7 @@ void sdbus_dump(sdbus_t* bus, FILE* fp)
         fprintf(fp,
             "  dom[%zu] name=%s points=%u value_off=%zu value_size=%zu"
             " ts_off=%zu quality_off=%zu\n",
-            i, d->name, d->n_points, d->region.value_off,
+            i, d->name, (unsigned)d->n_points, d->region.value_off,
             d->region.value_size, d->region.ts_off,
             d->region.quality_off);
     }

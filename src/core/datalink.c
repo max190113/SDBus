@@ -11,8 +11,13 @@
 #include "sdbus_internal.h"
 #include <string.h>
 
+/* 域在 buffer 内的真实字节跨度：value_off → quality[] 末尾。
+ * 不能写 value_size + 5*n_points —— 值区与 ts[] 之间有 1~3B
+ * 对齐填充（compute_layout 按 4 对齐 ts_off），漏算即截断
+ * quality[] 尾部（api-review §1.1） */
 #define REGION_BYTES(d) \
-    ((d)->region.value_size + 5ull * (d)->n_points)  /* 值区+ts[]+quality[] */
+    ((size_t)(d)->region.quality_off + (size_t)(d)->n_points \
+     - (d)->region.value_off)
 
 /* ---- 池初始化（freeze 挂点调用） ---- */
 sdbus_status_t sdbus_pool_init(sdbus_t* bus)
@@ -28,15 +33,19 @@ sdbus_status_t sdbus_pool_init(sdbus_t* bus)
 
     for (uint32_t i = 0; i < bus->pool_n_cfg; i++) {
         /* 独立分配（连续大块留给 O5 巨页/静态段 port 位）
-         * 尾部含按域版本序号与最后更新时间（版本化新鲜度） */
+         * 尾部含按域版本序号与最后更新时间（版本化新鲜度）。
+         * 半途 OOM → 立即回滚整池（§1.2）：失败保持零副作用
+         * （pool=NULL），freeze 重试/deactivate/destroy 均安全 */
         sdbuf_t* b = (sdbuf_t*)sdbus_plat_alloc(SDBUF_TOTAL(bus), 0);
-        if (!b) return SDBUS_E_INVAL;
+        if (!b) { sdbus_pool_fini(bus); return SDBUS_E_INVAL; }
         /* F1 初始化约定：全池清零 + valid_thru=0 + last_dirty 全 0
          * 三者一致 → 从未写过的域发布全零（合法快照），绝不发布残渣 */
         memset(b, 0, SDBUF_TOTAL(bus));
         b->magic = SDBUS_BUF_MAGIC;
         atomic_init(&b->refcnt, 0);
         atomic_init(&b->epoch, 0);
+        sdbus_a_store_rlx64(&b->seq, 0); /* init 走 port 层（MCU 无 64bit
+                                            原子指令，见 sdbus_atomic.h） */
         bus->pool[i] = b;
     }
     bus->pool_total = SDBUF_TOTAL(bus);
@@ -49,7 +58,7 @@ sdbus_status_t sdbus_pool_init(sdbus_t* bus)
      * RUN 态首次 read 无需先经过 commit */
     sdbus_a_store_rlx32(&bus->pool[0]->epoch, 1);
     sdbus_a_store_rel_ptr(&bus->front, bus->pool[0]);
-    bus->back = bus->pool[1];
+    sdbus_a_store_rlx_ptr(&bus->back, bus->pool[1]);
     return SDBUS_OK;
 }
 
@@ -93,13 +102,14 @@ sdbus_status_t sdbus_pool_reset(sdbus_t* bus)
         b->magic = SDBUS_BUF_MAGIC;
         atomic_init(&b->refcnt, 0);
         atomic_init(&b->epoch, 0);
+        sdbus_a_store_rlx64(&b->seq, 0);   /* 同 pool_init：port 层初始化 */
     }
     bus->seq_gen = 0;
     memset(bus->last_dirty, 0, sizeof bus->last_dirty);
     memset(bus->dirty, 0, sizeof bus->dirty);
     sdbus_a_store_rlx32(&bus->pool[0]->epoch, 1);   /* 重新发布初版 */
     sdbus_a_store_rel_ptr(&bus->front, bus->pool[0]);
-    bus->back = bus->pool[1];
+    sdbus_a_store_rlx_ptr(&bus->back, bus->pool[1]);
     return SDBUS_OK;
 }
 
@@ -111,27 +121,46 @@ void sdbus_pool_fini(sdbus_t* bus)
     sdbus_plat_free(bus->pool);
     bus->pool = NULL;
     sdbus_a_store_rlx_ptr(&bus->front, NULL);
-    bus->back = NULL;
+    sdbus_a_store_rlx_ptr(&bus->back, NULL);
 }
 
-/* ---- write_frame ---- */
-static sdbus_status_t ent_write(sdbus_t* bus, sdbus_domain_t dom,
+/* ---- write_frame ----
+ * 两段式：ent_check 整批校验（纯读）→ 通过后才动 staging。
+ * 任一条目非法 = 整批拒绝，staging 零改动（spec 02 §7 零副作用）。 */
+static sdbus_status_t ent_check(sdbus_domain_t dom,
                                 const sdbus_wr_ent_t* e)
 {
     if (e->index >= dom->n_points)          return SDBUS_E_RANGE;
     if (e->type >= SDBUS_T_COUNT ||
         e->type != dom->types[e->index])    return SDBUS_E_INVAL;  /* T15 */
+    return SDBUS_OK;
+}
 
-    size_t off = dom->region.value_off;
-    for (uint32_t p = 0; p < e->index; p++)
-        off += sdbus_type_size(dom->types[p]);
+static void ent_write(sdbus_t* bus, sdbus_domain_t dom,
+                      const sdbus_wr_ent_t* e,
+                      uint32_t* hint_idx, size_t* off_hint)
+{
+    /* 值区偏移：批次内紧接上一条（index 连续递增）时增量步进 O(1)；
+     * 首条/乱序回退逐点累加 O(index)（整帧升序批次整体 O(n)，
+     * 消除历史 O(n²)）。hint 只在本批内有效，不跨 write_frame。
+     * 入参已由 ent_check 整批校验。 */
+    size_t off;
+    if (*hint_idx + 1 == e->index && *hint_idx != UINT32_MAX) {
+        off = *off_hint + sdbus_type_size(dom->types[e->index - 1]);
+    } else {
+        off = dom->region.value_off;
+        for (uint32_t p = 0; p < e->index; p++)
+            off += sdbus_type_size(dom->types[p]);
+    }
+    *hint_idx = e->index;
+    *off_hint = off;
     size_t sz = sdbus_type_size(e->type);
 
-    uint8_t* base = bus->back->data;
+    uint8_t* base =
+        ((sdbuf_t*)sdbus_a_load_rlx_ptr(&bus->back))->data;
     memcpy(base + off, &e->val, sz);        /* union 首址取 sz 字节 */
     *(uint32_t*)(base + dom->region.ts_off + 4u * e->index)      = e->ts;
     *(uint8_t* )(base + dom->region.quality_off + 1u * e->index) = e->quality;
-    return SDBUS_OK;
 }
 
 sdbus_status_t sdbus_write_frame(sdbus_t* bus, sdbus_domain_t dom,
@@ -140,24 +169,110 @@ sdbus_status_t sdbus_write_frame(sdbus_t* bus, sdbus_domain_t dom,
     sdbus_status_t rc = sdbus_domain_check(bus, dom, SDBUS_S_RUN);
     if (rc) return rc;
     if (!ents) return SDBUS_E_INVAL;
+    if (n == 0) return SDBUS_OK;   /* 空批次 no-op：不还原底版、不置 dirty */
 
-    /* lazy 拷贝：本拍首次写该域且 back 落后时，先从 front 还原底版
-     * （防上上拍数据残留在 back）。front 原子读（relaxed 足够：
-     * write 与 commit 串行，仅取拷贝源） */
+    /* 整批校验先于一切 staging 改动（含 lazy 还原）：任一条目非法
+     * 即整批拒绝，已过条目不会随本拍 commit 发布 */
+    for (size_t i = 0; i < n; i++)
+        if ((rc = ent_check(dom, &ents[i]))) return rc;
+
     sdbus_t* B = bus;
-    sdbuf_t* b = B->back;
-    if (B->last_dirty[dom->id] > b->valid_thru) {
+    sdbuf_t* b = (sdbuf_t*)sdbus_a_load_rlx_ptr(&B->back);
+    /* lazy 拷贝：back 落后于 front 时先整段还原底版
+     * （防上上拍数据残留）。front 原子读（relaxed 足够：
+     * write 与 commit 串行，仅取拷贝源）。
+     * dirty=1（本拍已写过同一 staging back）时底版已是最新内容，
+     * 直接叠加即可。判据与 commit 的 gap-copy 一致
+     * （last_dirty > valid_thru 且 dirty 区分"pending 已发布"与
+     * "pending 在本 staging"两态）。 */
+    if (B->last_dirty[dom->id] > b->valid_thru && !B->dirty[dom->id]) {
         sdbuf_t* f = (sdbuf_t*)sdbus_a_load_rlx_ptr(&B->front);
         memcpy(b->data + dom->region.value_off,
                f->data + dom->region.value_off,
                REGION_BYTES(dom));
     }
 
+    uint32_t hint_idx = UINT32_MAX;
+    size_t off_hint = 0;
     for (size_t i = 0; i < n; i++)
-        if ((rc = ent_write(bus, dom, &ents[i]))) return rc;
+        ent_write(bus, dom, &ents[i], &hint_idx, &off_hint);
 
     B->last_dirty[dom->id] = B->seq_gen + 1;    /* 待发布序号 */
     B->dirty[dom->id] = 1;
+    return SDBUS_OK;
+}
+
+/* ---- 成块写（packed 源，扩大 copy 粒度） ----
+ * 逐 entry 写的粒度上限由 wr_ent_t 的交错布局决定（源不可合并）；
+ * packed API 让调用方直接提供稠密值串，目的端 value/ts/quality
+ * 三段皆连续 → 以整段 memcpy/填充成帧。 */
+
+sdbus_status_t sdbus_write_packed(sdbus_t* bus, sdbus_domain_t dom,
+                                  uint32_t start, uint32_t count,
+                                  const void* vals, size_t bytes,
+                                  uint32_t ts, uint8_t quality)
+{
+    sdbus_status_t rc = sdbus_domain_check(bus, dom, SDBUS_S_RUN);
+    if (rc) return rc;
+    if (!vals || count == 0) return SDBUS_E_INVAL;
+    if (start >= dom->n_points || count > dom->n_points - start)
+        return SDBUS_E_RANGE;
+
+    /* 片内声明类型必须同构，否则 packed 串的步进解释不成立；
+     * bytes 容量契约 ≔ type_size×count（与读侧 value_cap 对称），
+     * 调用侧元素尺寸理解错误直接拒收而非静默截断 */
+    sdbus_type_t t = dom->types[start];
+    for (uint32_t p = 1; p < count; p++)
+        if (dom->types[start + p] != t) return SDBUS_E_INVAL;
+    size_t sz = sdbus_type_size(t);
+    if (bytes != sz * (size_t)count) return SDBUS_E_INVAL;
+
+    sdbus_t* B = bus;
+    sdbuf_t* b = (sdbuf_t*)sdbus_a_load_rlx_ptr(&B->back);
+    /* 部分覆盖 → 先还原底版（判据同 write_frame 的 lazy 还原） */
+    if (B->last_dirty[dom->id] > b->valid_thru && !B->dirty[dom->id]) {
+        sdbuf_t* f = (sdbuf_t*)sdbus_a_load_rlx_ptr(&B->front);
+        memcpy(b->data + dom->region.value_off,
+               f->data + dom->region.value_off,
+               REGION_BYTES(dom));
+    }
+
+    size_t off = dom->region.value_off;
+    for (uint32_t p = 0; p < start; p++)
+        off += sdbus_type_size(dom->types[p]);
+
+    uint8_t* base = b->data;
+    memcpy(base + off, vals, sz * (size_t)count);
+    uint32_t* tsq = (uint32_t*)(base + dom->region.ts_off + 4u * start);
+    for (uint32_t p = 0; p < count; p++) tsq[p] = ts;
+    memset(base + dom->region.quality_off + start, quality, count);
+
+    B->last_dirty[dom->id] = B->seq_gen + 1;    /* 待发布序号 */
+    B->dirty[dom->id] = 1;
+    return SDBUS_OK;
+}
+
+sdbus_status_t sdbus_replace_packed(sdbus_t* bus, sdbus_domain_t dom,
+                                    const void* vals, size_t bytes,
+                                    uint32_t ts, uint8_t quality)
+{
+    sdbus_status_t rc = sdbus_domain_check(bus, dom, SDBUS_S_RUN);
+    if (rc) return rc;
+    if (!vals) return SDBUS_E_INVAL;
+    /* bytes 容量契约：必须恰为全域值区（布局同 read value_buf） */
+    if (bytes != dom->region.value_size) return SDBUS_E_INVAL;
+
+    /* 全量覆盖 → 无需 lazy 还原：1 次 memcpy + ts/quality 填充 */
+    uint8_t* base =
+        ((sdbuf_t*)sdbus_a_load_rlx_ptr(&bus->back))->data;
+    memcpy(base + dom->region.value_off, vals, dom->region.value_size);
+
+    uint32_t* tsq = (uint32_t*)(base + dom->region.ts_off);
+    for (uint32_t p = 0; p < dom->n_points; p++) tsq[p] = ts;
+    memset(base + dom->region.quality_off, quality, dom->n_points);
+
+    bus->last_dirty[dom->id] = bus->seq_gen + 1;
+    bus->dirty[dom->id] = 1;
     return SDBUS_OK;
 }
 
@@ -167,11 +282,14 @@ sdbus_status_t sdbus_commit(sdbus_t* bus)
     if (!bus || bus->magic != SDBUS_BUS_MAGIC) return SDBUS_E_INVAL;
     if (sdbus_a_load_acq32(&bus->state) != SDBUS_S_RUN) return SDBUS_E_NOTRUN;
 
-    /* 1. 补拷缺口域：隔拍未写的域从 front 兜底（T12） */
-    sdbuf_t* f = (sdbuf_t*)sdbus_a_load_rlx_ptr(&bus->front);
+    /* 1. 补拷缺口域：隔拍未写的域从 front 兜底（T12）。
+     * back 取原子读（写者串行值稳定；原子化是为 get_stats 的
+     * 任意线程观测 —— §7.1） */
+    sdbuf_t* f    = (sdbuf_t*)sdbus_a_load_rlx_ptr(&bus->front);
+    sdbuf_t* back = (sdbuf_t*)sdbus_a_load_rlx_ptr(&bus->back);
     for (size_t i = 0; i < bus->n_domains; i++) {
-        if (bus->last_dirty[i] > bus->back->valid_thru && !bus->dirty[i])
-            memcpy(bus->back->data + bus->domains[i].region.value_off,
+        if (bus->last_dirty[i] > back->valid_thru && !bus->dirty[i])
+            memcpy(back->data + bus->domains[i].region.value_off,
                    f->data + bus->domains[i].region.value_off,
                    REGION_BYTES(&bus->domains[i]));
     }
@@ -188,16 +306,18 @@ sdbus_status_t sdbus_commit(sdbus_t* bus)
     sdbuf_t* cand = NULL;
     for (uint32_t i = 0; i < bus->pool_n_cfg; i++) {
         sdbuf_t* p = bus->pool[i];
-        if (p != bus->back && p != f &&
+        if (p != back && p != f &&
             sdbus_a_load_acq32(&p->refcnt) == 0)
             { cand = p; break; }
     }
-    if (!cand) { bus->n_busy++; return SDBUS_E_BUSY; }
+    if (!cand) { sdbus_a_fetch_add_rlx32(&bus->n_busy, 1);   /* 任意线程观测 */
+                 return SDBUS_E_BUSY; }
 
     /* 2. 定稿头 + 版本化域新鲜度（旧快照识别旧域） */
-    sdbuf_t* pub = bus->back;
-    pub->seq        = ++bus->seq_gen;
-    pub->valid_thru = pub->seq;
+    sdbuf_t* pub = back;
+    uint64_t s = ++bus->seq_gen;
+    sdbus_a_store_rlx64(&pub->seq, s);   /* 共享原子（get_stats 诊断读），rlx */
+    pub->valid_thru = s;
     uint64_t now = sdbus_plat_now_us();
     pub->commit_ts  = (bus->ts_unit == SDBUS_TS_MS) ? now / 1000u : now;
     {
@@ -217,10 +337,10 @@ sdbus_status_t sdbus_commit(sdbus_t* bus)
     /* 3/4. 发布（epoch 先于 front，顺序不可换——§5.4 双重校验前提） */
     sdbus_a_store_rel32(&pub->epoch, sdbus_a_load_rlx32(&pub->epoch) + 1);
     sdbus_a_store_rel_ptr(&bus->front, pub);   /* 单写者 store 即 exchange */
-    bus->back = cand;
+    sdbus_a_store_rlx_ptr(&bus->back, cand);
 
     /* 6. 清本拍 dirty */
     for (size_t i = 0; i < bus->n_domains; i++) bus->dirty[i] = 0;
-    bus->n_commits++;                     /* 观测计数（宿主私有） */
+    sdbus_a_fetch_add_rlx64(&bus->n_commits, 1);  /* 任意线程观测 */
     return SDBUS_OK;
 }

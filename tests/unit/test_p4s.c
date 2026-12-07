@@ -2,7 +2,7 @@
  * ENOTSUP 契约 + 静态路径全功能回归。
  * 本文件与整个 SDBUS_SRC 在 -DSDBUS_CFG_STATIC_SCHEMA=1 下编译：
  * 编译通过本身 = ABI 面完整（无 #ifdef 挖洞导致的编译错）。 */
-#include <sdbus/sdbus.h>
+#include <sdbus/sdbus_ext.h>
 #include "demo_schema.h"
 #include <stdio.h>
 #include <string.h>

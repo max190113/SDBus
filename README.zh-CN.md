@@ -25,7 +25,12 @@ sdbus_register_points(bus, d, pts, 1);
 sdbus_freeze(bus);                       /* → RUN，任意线程读 */
 ```
 
-完整 API：`include/sdbus/sdbus.h`。
+建表、生命周期、读写和快照使用 [`<sdbus/sdbus.h>`](include/sdbus/sdbus.h)。
+需要订阅和运行诊断时，改用 [`<sdbus/sdbus_ext.h>`](include/sdbus/sdbus_ext.h)：
+它已包含核心头，仍链接同一个库。
+
+[单进程示例](examples/simple)（见其 [README](examples/simple/README.md)）还演示了设备适配器订阅期望值、宿主将实测值
+回灌到另一个域。用 `ctest --test-dir build -R '^example$' -V` 查看输出。
 
 ## 构建
 
@@ -44,12 +49,12 @@ cd build && ctest
 
 | 路径 | 内容 |
 |---|---|
-| `include/sdbus/` | 公共 API（单头） |
+| `include/sdbus/` | 公共 API（核心头和扩展头） |
 | `src/core/` | 状态机 / 布局 / 池 / 读写 / 观测 |
 | `src/platform/` | port 层：分配钩子 + 原子窄接口（spec 03） |
 | `tools/gen_binding.py` | 点表（JSON/YAML）→ const 布局表 + 特化访问器 |
 | `tests/` | p0~p4p4s（单元/并发/白盒）、TSan 脚本用例 |
-| `examples/` | `simple.c`（单进程裸用）、`rtdb_proto/`（跨进程 mmap 原型） |
+| `examples/` | [simple/](examples/README.md)（单进程裸用）、[rtdb_proto/](examples/README.md)（跨进程 mmap 原型） |
 | `scripts/` | TSan 运行、静态/动态体积对比 |
 | `docs/spec/` | 00 概览 ~ 04 架构（决策与理由都在这） |
 | `docs/testing.md` | 构建/测试操作手册 |

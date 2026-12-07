@@ -1,0 +1,443 @@
+/* SDBus P6 测试 — 错误/边界路径补测（api-review 覆盖缺口矩阵回落）
+ * 覆盖面：BUILD 态守卫、注册/配额/名字表异常、freeze_static 迷你布局、
+ * 写路径契约拒绝（frame/packed/replace）、快照 API 守卫、池 pin 阻塞
+ * E_BUSY、deactivate→freeze 往返、validate 定向破坏、周期订阅、
+ * ts_unit=MS、平台对齐分配。 */
+#include <sdbus/sdbus_ext.h>
+#include "sdbus_internal.h"
+#include <stdio.h>
+#include <string.h>
+#include <stdint.h>
+
+static int g_fail = 0;
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { printf("FAIL: %s (line %d)\n", msg, __LINE__); g_fail++; } \
+} while (0)
+
+/* ---- 夹具 ---- */
+static sdbus_t* mk_bus(uint32_t pool_n, sdbus_ts_unit_t unit)
+{
+    sdbus_config_t c;
+    memset(&c, 0, sizeof c);
+    c.pool_n  = pool_n;
+    c.ts_unit = unit;
+    return sdbus_create(&c);
+}
+
+static sdbus_domain_t reg_dom(sdbus_t* b, const char* name,
+                              const sdbus_point_desc_t* pts, uint32_t n)
+{
+    sdbus_domain_desc_t d = { .name = name };
+    sdbus_domain_t dom = sdbus_register_domain(b, &d);
+    if (!dom) return NULL;
+    if (sdbus_register_points(b, dom, pts, n) != SDBUS_OK) return NULL;
+    return dom;
+}
+
+static sdbus_wr_ent_t ent(uint32_t i, sdbus_type_t t, uint32_t v)
+{
+    sdbus_wr_ent_t e;
+    memset(&e, 0, sizeof e);
+    e.index   = i;
+    e.type    = t;
+    e.ts      = 1;
+    e.quality = 3;
+    switch (t) {
+    case SDBUS_T_U16: e.val.u16 = (uint16_t)v; break;
+    case SDBUS_T_I16: e.val.i16 = (int16_t)v;  break;
+    case SDBUS_T_F32: e.val.f32 = (float)v;    break;
+    default:          e.val.u32 = v;           break;
+    }
+    return e;
+}
+
+int main(void)
+{
+    /* ================= A. BUILD 态守卫 ================= */
+    sdbus_point_desc_t p5[5] = {
+        { "v0", SDBUS_T_U16 }, { "v1", SDBUS_T_F32 }, { "v2", SDBUS_T_BOOL },
+        { "v3", SDBUS_T_F64 }, { "v4", SDBUS_T_BLOB8 },
+    };
+    sdbus_t* bb = mk_bus(4, SDBUS_TS_US);
+    CHECK(bb, "A create");
+    CHECK(!sdbus_create(NULL), "A create null");
+
+    sdbus_domain_t d0 = reg_dom(bb, "build", p5, 5);
+    CHECK(d0, "A dom big-types");            /* BOOL/F64/BLOB8 尺寸注册路径 */
+
+    CHECK(sdbus_register_points(bb, d0, p5, 5) == SDBUS_E_INVAL, "A pts dup");
+    CHECK(sdbus_register_points(bb, d0, NULL, 5) == SDBUS_E_INVAL, "A pts null");
+
+    sdbus_wr_ent_t we = ent(0, SDBUS_T_U16, 1);
+    CHECK(sdbus_write_frame(bb, d0, &we, 1) == SDBUS_E_NOTRUN, "A write notrun");
+    CHECK(sdbus_write_frame(bb, d0, &we, 0) == SDBUS_E_NOTRUN, "A write notrun0");
+    CHECK(sdbus_commit(bb) == SDBUS_E_NOTRUN, "A commit notrun");
+
+    sdbus_stats_t st;
+    sdbus_get_stats(bb, &st);                /* BUILD：池未建，全零 */
+    CHECK(st.commits == 0, "A stats build");
+    sdbus_get_stats(NULL, &st);              /* 坏句柄：静默 no-op */
+    sdbus_get_stats(bb, NULL);
+
+    CHECK(sdbus_domain_count(bb) == 1, "A count");
+    CHECK(sdbus_domain_count(NULL) == 0, "A count null");
+    CHECK(!sdbus_domain_at(bb, 1), "A at oob");
+    CHECK(!sdbus_domain_at(NULL, 0), "A at null");
+
+    CHECK(!sdbus_lookup_domain(bb, "build"), "A lookup prefreeze");
+    CHECK(!sdbus_lookup_domain(bb, NULL), "A lookup nullname");
+    CHECK(!sdbus_lookup_domain(NULL, "x"), "A lookup nullbus");
+
+    CHECK(sdbus_domain_value_size(bb, NULL) == 0, "A vs null");
+    CHECK(sdbus_domain_meta_size(bb, NULL) == 0, "A ms null");
+    CHECK(sdbus_domain_points(bb, NULL) == 0, "A np null");
+
+    sdbus_point_info_t pi;
+    CHECK(sdbus_point_info(bb, d0, 3, NULL) == SDBUS_E_INVAL, "A pi nullout");
+    CHECK(sdbus_point_info(bb, d0, 5, &pi) == SDBUS_E_RANGE, "A pi oob");
+
+    CHECK(bb->pool == NULL, "A pool prefreeze");
+    CHECK(sdbus_validate(bb) == SDBUS_OK, "A validate build");
+    CHECK(sdbus_deactivate(NULL) == SDBUS_E_INVAL, "A deact null");
+    sdbus_destroy(NULL);
+
+    /* ================= B. 注册守卫 ================= */
+    {
+        sdbus_t* gb = mk_bus(4, SDBUS_TS_US);
+        CHECK(gb, "B create");
+        CHECK(!sdbus_register_domain(gb, NULL), "B desc null");
+        sdbus_domain_desc_t dn = { .name = NULL };
+        CHECK(!sdbus_register_domain(gb, &dn), "B name null");
+        sdbus_domain_desc_t de = { .name = "" };
+        CHECK(!sdbus_register_domain(gb, &de), "B name empty");
+
+        char ln[SDBUS_NAME_MAX * 2];
+        memset(ln, 'a', sizeof ln);
+        ln[sizeof ln - 1] = 0;
+        sdbus_domain_desc_t dl = { .name = ln };
+        CHECK(!sdbus_register_domain(gb, &dl), "B name long");
+
+        sdbus_point_desc_t pgood = { "x", SDBUS_T_U16 };
+        sdbus_point_desc_t plong = { ln, SDBUS_T_U16 };
+        sdbus_point_desc_t pnull = { NULL, SDBUS_T_U16 };
+        sdbus_point_desc_t pbad  = { "bad", (sdbus_type_t)0xF0 };
+        sdbus_domain_t dg = reg_dom(gb, "g1", &pgood, 1);
+        CHECK(dg, "B dom");
+        CHECK(sdbus_register_points(gb, dg, &plong, 1) == SDBUS_E_INVAL, "B pn long");
+        CHECK(sdbus_register_points(gb, dg, &pnull, 1) == SDBUS_E_INVAL, "B pn null");
+        CHECK(sdbus_register_points(gb, dg, &pbad, 1) == SDBUS_E_INVAL, "B type bad");
+        sdbus_destroy(gb);
+    }
+
+    /* ================= C. 配额 + 名字表 ================= */
+    {
+        sdbus_t* qb = mk_bus(4, SDBUS_TS_US);
+        CHECK(qb, "C create");
+        char nm[16];
+        sdbus_point_desc_t qpt = { "q", SDBUS_T_U16 };
+        for (uint32_t i = 0; i < SDBUS_MAX_DOMAINS; i++) {
+            snprintf(nm, sizeof nm, "d%u", (unsigned)i);
+            sdbus_domain_desc_t qd = { .name = nm };
+            CHECK(sdbus_register_domain(qb, &qd), "C quota ok");
+            sdbus_domain_t qd2 = sdbus_lookup_domain(qb, nm);  /* BUILD：未建表 */
+            (void)qd2;
+            CHECK(sdbus_register_points(qb, sdbus_domain_at(qb, i), &qpt, 1)
+                  == SDBUS_OK, "C pts");
+        }
+        snprintf(nm, sizeof nm, "d65");
+        sdbus_domain_desc_t qd65 = { .name = nm };
+        CHECK(!sdbus_register_domain(qb, &qd65), "C quota full");
+        CHECK(sdbus_freeze(qb) == SDBUS_OK, "C freeze");
+        CHECK(sdbus_lookup_domain(qb, "d7") == sdbus_domain_at(qb, 7), "C hit");
+        CHECK(!sdbus_lookup_domain(qb, "nope"), "C miss");
+        CHECK(!sdbus_lookup_domain(qb, ""), "C miss empty");
+        CHECK(!sdbus_lookup_domain(qb, nm), "C miss len");
+        CHECK(sdbus_validate(qb) == SDBUS_OK, "C validate");
+        sdbus_deactivate(qb);
+        sdbus_destroy(qb);
+    }
+
+    /* ================= D. 重名域 → freeze 拒绝 ================= */
+    {
+        sdbus_t* db = mk_bus(4, SDBUS_TS_US);
+        CHECK(db, "D create");
+        sdbus_point_desc_t dpt = { "x", SDBUS_T_U16 };
+        CHECK(reg_dom(db, "same", &dpt, 1), "D dom1");
+        CHECK(reg_dom(db, "same", &dpt, 1), "D dom2");
+        CHECK(sdbus_freeze(db) == SDBUS_E_INVAL, "D dup freeze");
+        sdbus_destroy(db);
+    }
+
+    /* ================= E. freeze_static：校验全谱 + 迷你布局 ================= */
+    {
+        static const sdbus_type_t  st_t_u[2]  = { SDBUS_T_U16, SDBUS_T_U16 };
+        static const char* const   st_pn[2]   = { "a", "b" };
+        static const sdbus_type_t  st_t_bad[2] = { SDBUS_T_U16, (sdbus_type_t)0xF0 };
+        static const sdbus_layout_dom_t lay_ok = {
+            .name = "st", .n_points = 2, .types = st_t_u, .pnames = st_pn,
+            .value_off = 0, .value_size = 4, .ts_off = 4, .quality_off = 12,
+        };
+        static const sdbus_layout_t lay_v = { .n_domains = 1, .data_size = 14,
+                                              .doms = &lay_ok };
+        sdbus_layout_dom_t lk = lay_ok;
+        sdbus_layout_t lv = lay_v;
+
+        sdbus_t* sb = mk_bus(4, SDBUS_TS_US);
+        CHECK(sb, "E create");
+        CHECK(sdbus_freeze_static(NULL, &lay_v) == SDBUS_E_INVAL, "E null bus");
+        CHECK(sdbus_freeze_static(sb, NULL) == SDBUS_E_INVAL, "E null lay");
+        lv.doms = NULL;
+        CHECK(sdbus_freeze_static(sb, &lv) == SDBUS_E_INVAL, "E doms null");
+        lv = lay_v; lv.n_domains = 0;
+        CHECK(sdbus_freeze_static(sb, &lv) == SDBUS_E_INVAL, "E n 0");
+        lv = lay_v; lv.n_domains = (uint32_t)SDBUS_MAX_DOMAINS + 1;
+        CHECK(sdbus_freeze_static(sb, &lv) == SDBUS_E_INVAL, "E n over");
+        lv = lay_v;
+
+        lk.name = "";
+        lv.doms = &lk;
+        CHECK(sdbus_freeze_static(sb, &lv) == SDBUS_E_INVAL, "E name empty");
+        lk.name = "this-name-is-way-way-too-long-for-sdbus-name-field-x";
+        CHECK(sdbus_freeze_static(sb, &lv) == SDBUS_E_INVAL, "E name long");
+        lk = lay_ok; lk.types = NULL; lv.doms = &lk;
+        CHECK(sdbus_freeze_static(sb, &lv) == SDBUS_E_INVAL, "E types null");
+        lk = lay_ok; lk.n_points = 0;
+        CHECK(sdbus_freeze_static(sb, &lv) == SDBUS_E_INVAL, "E np 0");
+        lk = lay_ok; lk.types = st_t_bad; lk.value_size = 5;   /* 尺寸冲突 */
+        CHECK(sdbus_freeze_static(sb, &lv) == SDBUS_E_INVAL, "E type bad");
+        lk = lay_ok; lk.value_size = 8;                        /* 和 != value_size */
+        CHECK(sdbus_freeze_static(sb, &lv) == SDBUS_E_INVAL, "E vsz mis");
+        lk = lay_ok; lk.ts_off = 2;                            /* ts < value 尾 */
+        CHECK(sdbus_freeze_static(sb, &lv) == SDBUS_E_INVAL, "E order");
+        lk = lay_ok; lk.value_off = 8;                         /* 越过 data_size 尾 */
+        CHECK(sdbus_freeze_static(sb, &lv) == SDBUS_E_INVAL, "E over");
+        lv = lay_v; lv.data_size = 4;                          /* quality 越界 */
+        CHECK(sdbus_freeze_static(sb, &lv) == SDBUS_E_INVAL, "E tail");
+
+        CHECK(sdbus_freeze_static(sb, &lay_v) == SDBUS_OK, "E ok");
+        CHECK(sdbus_freeze_static(sb, &lay_v) == SDBUS_E_NOTBUILD, "E rerun");
+        sdbus_deactivate(sb);
+        sdbus_destroy(sb);
+    }
+
+    /* ================= F. RUN 态：写路径守卫 + 快照 + E_BUSY ================= */
+    sdbus_point_desc_t mono_pts[4] = {
+        { "m0", SDBUS_T_U16 }, { "m1", SDBUS_T_U16 },
+        { "m2", SDBUS_T_U16 }, { "m3", SDBUS_T_U16 },
+    };
+    sdbus_point_desc_t mix_pts[3] = {
+        { "x0", SDBUS_T_U16 }, { "x1", SDBUS_T_F32 }, { "x2", SDBUS_T_U16 },
+    };
+    sdbus_t* wb = mk_bus(4, SDBUS_TS_US);
+    CHECK(wb, "F create");
+    sdbus_domain_t dmono = reg_dom(wb, "mono", mono_pts, 4);
+    sdbus_domain_t dmix  = reg_dom(wb, "mix", mix_pts, 3);
+    CHECK(dmono && dmix, "F doms");
+    CHECK(sdbus_freeze(wb) == SDBUS_OK, "F freeze");
+    sdbus_domain_t dmono2 = sdbus_lookup_domain(wb, "mono");
+    sdbus_domain_t dmix2  = sdbus_lookup_domain(wb, "mix");
+    CHECK(dmono2 == dmono && dmix2 == dmix, "F lookup hit");
+
+    /* 写帧守卫 */
+    sdbus_wr_ent_t fw[2];
+    fw[0] = ent(0, SDBUS_T_U16, 7);
+    fw[1] = ent(9, SDBUS_T_U16, 1);                       /* index 越界 */
+    CHECK(sdbus_write_frame(wb, dmono, NULL, 1) == SDBUS_E_INVAL, "F wf null");
+    CHECK(sdbus_write_frame(wb, dmono, fw, 2) == SDBUS_E_RANGE, "F wf range");
+    fw[1] = ent(1, SDBUS_T_F32, 1);                       /* 类型不符 → 整批拒 */
+    CHECK(sdbus_write_frame(wb, dmono, fw, 2) == SDBUS_E_INVAL, "F wf type");
+    CHECK(sdbus_write_frame(wb, dmono, fw, 0) == SDBUS_OK, "F wf empty");
+
+    /* packed 守卫 */
+    uint16_t pv4[4] = { 1, 2, 3, 4 };
+    CHECK(sdbus_write_packed(wb, dmono, 0, 4, NULL, 8, 1, 0) == SDBUS_E_INVAL,
+          "F wp null");
+    CHECK(sdbus_write_packed(wb, dmono, 0, 0, pv4, 8, 1, 0) == SDBUS_E_INVAL,
+          "F wp n0");
+    CHECK(sdbus_write_packed(wb, dmono, 4, 1, pv4, 2, 1, 0) == SDBUS_E_RANGE,
+          "F wp start");
+    CHECK(sdbus_write_packed(wb, dmono, 3, 2, pv4, 4, 1, 0) == SDBUS_E_RANGE,
+          "F wp span");
+    CHECK(sdbus_write_packed(wb, dmix, 0, 3, pv4, 12, 1, 0) == SDBUS_E_INVAL,
+          "F wp mixed");
+    CHECK(sdbus_write_packed(wb, dmono, 0, 2, pv4, 3, 1, 0) == SDBUS_E_INVAL,
+          "F wp bytes");
+    /* 部分覆盖写：commit 后新 back 落后于 last_dirty → 触发惰性还原 */
+    CHECK(sdbus_write_packed(wb, dmono, 0, 4, pv4, 8, 11, 2) == SDBUS_OK, "F wp full");
+    CHECK(sdbus_commit(wb) == SDBUS_OK, "F commit1");
+    uint16_t pv2[2] = { 9, 9 };
+    CHECK(sdbus_write_packed(wb, dmono, 1, 2, pv2, 4, 12, 1) == SDBUS_OK, "F wp part");
+    /* replace 守卫 + happy */
+    CHECK(sdbus_replace_packed(wb, dmono, NULL, 8, 1, 0) == SDBUS_E_INVAL, "F rp null");
+    CHECK(sdbus_replace_packed(wb, dmono, pv4, 7, 1, 0) == SDBUS_E_INVAL, "F rp bytes");
+    /* replace = 整域替换：值全量覆写 {1,2,3,4}，ts/quality 单值填满整片 */
+    CHECK(sdbus_replace_packed(wb, dmono, pv4, 8, 13, 2) == SDBUS_OK, "F rp ok");
+    CHECK(sdbus_commit(wb) == SDBUS_OK, "F commit2");
+
+    /* 读回验证（含 meta） */
+    uint16_t rv[4]; uint32_t rts[4]; uint8_t rq[4];
+    sdbus_read_req_t rr = { .value_buf = rv, .value_cap = sizeof rv,
+                            .ts_buf = rts, .quality_buf = rq };
+    sdbus_read_meta_t rm;
+    CHECK(sdbus_read(wb, dmono, &rr, &rm) == SDBUS_OK, "F read");
+    CHECK(rv[0] == 1 && rv[1] == 2 && rv[2] == 3 && rv[3] == 4, "F read vals");
+    CHECK(rts[0] == 13 && rts[2] == 13 && rq[3] == 2, "F read tsq");
+    rr.value_cap = 4;                                     /* 容量不足 */
+    CHECK(sdbus_read(wb, dmono, &rr, &rm) == SDBUS_E_INVAL, "F read cap");
+
+    /* 查询 happy（F 段补口径） */
+    uint32_t idv = 0;
+    CHECK(sdbus_domain_id(wb, dmono, &idv) == SDBUS_OK && idv == 0, "F id");
+    CHECK(sdbus_domain_points(wb, dmono) == 4, "F np");
+    CHECK(sdbus_domain_value_size(wb, dmono) == 8, "F vs");
+    CHECK(sdbus_domain_meta_size(wb, dmono) == 4 * 5, "F ms");
+    CHECK(sdbus_point_info(wb, dmono, 2, &pi) == SDBUS_OK, "F pi ok");
+    CHECK(pi.name && strcmp(pi.name, "m2") == 0 && pi.value_off == 4, "F pi field");
+
+    /* 跨总线域句柄：防护性 0 值 */
+    CHECK(sdbus_domain_value_size(wb, d0) == 0, "F cross vs");
+    CHECK(sdbus_domain_meta_size(wb, d0) == 0, "F cross ms");
+    CHECK(sdbus_write_frame(wb, d0, fw, 2) != SDBUS_OK, "F cross wf");
+
+    /* 订阅（PERIODIC 语义） */
+    sdbus_sub_t sub;
+    CHECK(sdbus_sub_init(wb, &sub, NULL, SDBUS_SUB_PERIODIC, 1) == SDBUS_OK,
+          "F sub init");   /* every_n=1：base 相位下首拍未到期、commit 后到期 */
+    sdbus_poll_meta_t pm;
+    sdbus_poll_ent_t pe;
+    uint16_t sv[4];
+    memset(&pe, 0, sizeof pe);
+    pe.dom = dmono;
+    pe.req.value_buf = sv; pe.req.value_cap = sizeof sv;
+    CHECK(sdbus_poll_copy(wb, &sub, &pe, 1, &pm) == SDBUS_OK, "F poll1");
+    CHECK(pm.delivered == 0, "F poll not-due");           /* bseq==last 相位 */
+    CHECK(sdbus_poll_copy(wb, &sub, &pe, 1, NULL) == SDBUS_OK, "F poll2");
+    CHECK(sdbus_poll_copy(wb, &sub, NULL, 1, &pm) == SDBUS_E_INVAL, "F poll null");
+    CHECK(sdbus_poll_copy(wb, NULL, &pe, 1, &pm) == SDBUS_E_INVAL, "F poll nosub");
+    CHECK(sdbus_commit(wb) == SDBUS_OK, "F commit3");
+    CHECK(sdbus_poll_copy(wb, &sub, &pe, 1, &pm) == SDBUS_OK, "F poll3");
+    CHECK(pm.delivered == 1 && sv[0] == 1, "F poll due");  /* 到期交付 */
+
+    /* 快照守卫 + happy + E_BUSY + re-freeze 往返 */
+    CHECK(!sdbus_snapshot_ref(NULL), "F snap ref null");
+    sdbus_snapshot_t* snap = sdbus_snapshot_ref(wb);
+    CHECK(snap, "F snap");
+    sdbus_read_req_t sr = { .value_buf = rv, .value_cap = sizeof rv,
+                            .ts_buf = rts, .quality_buf = rq };
+    CHECK(sdbus_snapshot_read(NULL, dmono, &sr, &rm) == SDBUS_E_INVAL, "F sr null");
+    CHECK(sdbus_snapshot_read(snap, dmono, &sr, &rm) == SDBUS_OK, "F sr ok");
+    CHECK(rm.version.seq >= 1 && rv[0] == 1, "F sr vals");
+    sr.value_buf = NULL;
+    CHECK(sdbus_snapshot_read(snap, dmono, &sr, &rm) == SDBUS_E_INVAL, "F sr buf");
+    sr.value_buf = rv; sr.value_cap = 4;
+    CHECK(sdbus_snapshot_read(snap, dmono, &sr, &rm) == SDBUS_E_INVAL, "F sr cap");
+    sdbus_snapshot_unref(NULL);                          /* NULL：合法 no-op */
+
+    /* 持 pin 走 deactivate → freeze：10ms 等待后 E_BUSY（§7a） */
+    CHECK(sdbus_deactivate(wb) == SDBUS_OK, "F deact");
+    CHECK(sdbus_poll_copy(wb, &sub, &pe, 1, &pm) == SDBUS_E_NOTRUN, "F poll build");
+    CHECK(sdbus_freeze(wb) == SDBUS_E_BUSY, "F freeze busy");
+    sdbus_snapshot_unref(snap);
+    CHECK(sdbus_freeze(wb) == SDBUS_OK, "F refreeze");    /* 池重置路径 */
+    CHECK(sdbus_validate(wb) == SDBUS_OK, "F validate run");
+
+    /* 统计口径 */
+    sdbus_get_stats(wb, NULL);
+    sdbus_get_stats(wb, &st);
+    CHECK(st.commits >= 3, "F stats commits");
+    CHECK(st.busy == 0, "F stats busy");
+
+    sdbus_dump(wb, stdout);
+    sdbus_dump(wb, NULL);
+
+    /* ================= G. validate 定向破坏（分层定位） ================= */
+    {
+        CHECK(sdbus_validate(wb) == SDBUS_OK, "G base");
+        sdbus_a_store_rlx32(&wb->state, (uint32_t)SDBUS_S_DEAD + 1);
+        CHECK(sdbus_validate(wb) == SDBUS_E_INVAL, "G state");
+        sdbus_a_store_rlx32(&wb->state, SDBUS_S_RUN);
+
+        sdbus_domain_t gdom = sdbus_domain_at(wb, 0);
+        uint32_t gmagic = gdom->magic;
+        gdom->magic = 0;
+        CHECK(sdbus_validate(wb) == SDBUS_E_INVAL, "G dmagic");
+        gdom->magic = gmagic;
+        uint32_t gid = gdom->id;
+        gdom->id = 9;
+        CHECK(sdbus_validate(wb) == SDBUS_E_INVAL, "G id");
+        gdom->id = gid;
+        char gname = gdom->name[0];
+        gdom->name[0] = 0;
+        CHECK(sdbus_validate(wb) == SDBUS_E_INVAL, "G name");
+        gdom->name[0] = gname;
+        sdbus_type_t* gtp = (sdbus_type_t*)(void*)gdom->types;
+        sdbus_type_t gtype = gtp[0];
+        gtp[0] = (sdbus_type_t)0xF0;
+        CHECK(sdbus_validate(wb) == SDBUS_E_INVAL, "G type");
+        gtp[0] = gtype;
+
+        size_t gnd = wb->n_domains;
+        wb->n_domains = 0;
+        CHECK(sdbus_validate(wb) == SDBUS_E_INVAL, "G nd 0");
+        wb->n_domains = (uint32_t)SDBUS_MAX_DOMAINS + 1;
+        CHECK(sdbus_validate(wb) == SDBUS_E_INVAL, "G nd over");
+        wb->n_domains = gnd;
+
+        void* gslots = wb->names.slots;
+        wb->names.slots = NULL;
+        CHECK(sdbus_validate(wb) == SDBUS_E_INVAL, "G slots");
+        wb->names.slots = gslots;
+        size_t gpt = wb->pool_total;
+        wb->pool_total = gpt + 1;
+        CHECK(sdbus_validate(wb) == SDBUS_E_INVAL, "G total");
+        wb->pool_total = gpt;
+        sdbuf_t* gf = (sdbuf_t*)sdbus_a_load_rlx_ptr(&wb->front);
+        sdbus_a_store_rlx_ptr(&wb->front, NULL);
+        CHECK(sdbus_validate(wb) == SDBUS_E_INVAL, "G front null");
+        sdbus_a_store_rlx_ptr(&wb->front, gf);
+        sdbuf_t* gp0 = wb->pool[0];
+        wb->pool[0] = wb->pool[1];                       /* front 不在池内 */
+        CHECK(sdbus_validate(wb) == SDBUS_E_INVAL, "G front notpool");
+        wb->pool[0] = gp0;
+        CHECK(sdbus_validate(wb) == SDBUS_OK, "G final");
+    }
+
+    /* ================= H. ts_unit=MS ================= */
+    {
+        sdbus_t* mb = mk_bus(3, SDBUS_TS_MS);
+        CHECK(mb, "H create");
+        sdbus_point_desc_t mpt[2] = { { "u0", SDBUS_T_U16 }, { "u1", SDBUS_T_U16 } };
+        sdbus_domain_t md = reg_dom(mb, "u", mpt, 2);
+        CHECK(md, "H dom");
+        CHECK(sdbus_freeze(mb) == SDBUS_OK, "H freeze");
+        sdbus_wr_ent_t mw = ent(0, SDBUS_T_U16, 5);
+        CHECK(sdbus_write_frame(mb, md, &mw, 1) == SDBUS_OK, "H write");
+        CHECK(sdbus_commit(mb) == SDBUS_OK, "H commit");
+        uint16_t mv[2]; uint32_t mts[2];
+        sdbus_read_req_t mr = { .value_buf = mv, .value_cap = sizeof mv,
+                                .ts_buf = mts, .quality_buf = NULL };
+        sdbus_read_meta_t mm;
+        CHECK(sdbus_read(mb, md, &mr, &mm) == SDBUS_OK, "H read");
+        CHECK(mm.version.commit_ts > 0, "H ms ts set");
+        sdbus_deactivate(mb);
+        sdbus_destroy(mb);
+    }
+
+    /* ================= I. 平台分配对齐 ================= */
+    {
+        void* q = sdbus_plat_alloc(32, 64);
+        CHECK(q && ((uintptr_t)q % 64) == 0, "I align 64");
+        sdbus_plat_free(q);
+        void* q2 = sdbus_plat_alloc(8, 4);
+        CHECK(q2, "I align small");
+        sdbus_plat_free(q2);
+    }
+
+    /* ================= 收尾 ================= */
+    sdbus_deactivate(wb);
+    sdbus_destroy(wb);
+    sdbus_destroy(bb);                                   /* BUILD 态销毁 */
+
+    printf(g_fail ? "test_p6: FAILED (%d)\n" : "test_p6: all passed\n", g_fail);
+    return g_fail ? 1 : 0;
+}

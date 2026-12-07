@@ -13,7 +13,8 @@
 ## 2. 文件与模块布局
 
 ```
-include/sdbus/sdbus.h        # 全部公开 API，仅此一个头
+include/sdbus/sdbus.h        # 核心 API：建表、生命周期、读写与快照
+include/sdbus/sdbus_ext.h    # 扩展 API：订阅与运行诊断，包含核心头
 src/core/
   instance.c                 # create/destroy/状态机
   builder.c                  # 域注册、freeze（布局计算+名字表构建+池分配）

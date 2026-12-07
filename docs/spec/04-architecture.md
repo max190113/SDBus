@@ -7,8 +7,10 @@
 
 ```
 SDBus/
-├── include/sdbus/sdbus.h        # 唯一公开头：全部 C ABI（spec 02 §6）
-│                                #   + sdbus_cfg.h（编译期配置注入点）
+├── include/sdbus/
+│   ├── sdbus.h                  # 核心 API：建表、生命周期、读写与快照
+│   ├── sdbus_ext.h              # 扩展 API：订阅与运行诊断，包含核心头
+│   └── sdbus_cfg.h.in           # 编译期配置模板
 ├── src/
 │   ├── core/                    # 平台无关核心（只依赖 src/platform）
 │   │   ├── instance.c           #   create / destroy / 状态机
@@ -38,7 +40,8 @@ SDBus/
 ```
 
 分仓原则：`src/core` 不 include 任何系统头（经 `sdbus_plat.h` 间接）；
-`include/sdbus/sdbus.h` 是唯一 ABI 面，其余头文件一律不安装。
+公开 C ABI 由 `sdbus.h` 和 `sdbus_ext.h` 声明，二者链接同一个库；
+内部头不对应用公开。
 
 ## 2. 架构总图
 
@@ -52,7 +55,7 @@ flowchart TB
 
     subgraph CORE["SDBus Core —— 被动原语库（无线程、无节奏、无 IPC）"]
         direction TB
-        API["C ABI: sdbus.h（spec 01/02 唯一契约面）"]
+        API["C ABI: sdbus.h / sdbus_ext.h"]
         LIFE["instance + builder + nametab<br/>BUILD 期：注册→freeze→布局/名字表/池"]
         WRITE["datalink: write_frame / commit<br/>lazy 域拷贝 + 发布"]
         READ["reader: pin(双校验) / read / snapshot"]
@@ -80,8 +83,8 @@ flowchart TB
 
 三个要点在图上可直读：
 
-1. **唯一跨模块边界 = C ABI**：上层（含 RTDB）只看见 `sdbus.h`，
-   Core 内部模块划分是实现细节，可自由重构。
+1. **唯一跨模块边界 = C ABI**：上层（含 RTDB）按需包含核心头或扩展头；
+   内部模块划分是实现细节。
 2. **全部并发集中在 POOL 一个方框**：跨线程共享仅 3 个字
    （front / refcnt / epoch，spec 02 §5.4），上下游模块皆单线程或无状态。
 3. **平台差异全部下沉 PORT**：core 编译期选定 port，无运行时探测。

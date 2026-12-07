@@ -63,13 +63,14 @@ sdbus_status_t sdbus_core_copy_out(const sdbus_t* bus,
 
     if (meta) {
         /* 版本化新鲜度：dseq 随版本走，旧快照如实报旧拍（§5.5/T14） */
-        meta->version.seq       = b->seq;
+        meta->version.seq       = sdbus_a_load_rlx64(&b->seq);
         meta->version.commit_ts = b->commit_ts;
         meta->last_dirty  = SDBUF_DSEQ(b, bus->data_size)[dom->id];
         meta->last_update_ts =
             SDBUF_LAST_UPDATE_TS(b, bus->data_size, bus->n_domains)[dom->id];
         meta->updated_this_seq =
-            (uint8_t)(b->seq != 0 && meta->last_dirty == b->seq);
+            (uint8_t)(meta->version.seq != 0
+                      && meta->last_dirty == meta->version.seq);
         meta->was_retried = 0;
     }
     return SDBUS_OK;

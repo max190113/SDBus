@@ -8,7 +8,7 @@
  * 验证单核原子形态（屏障 + PRIMASK 临界区 RMW）下协议成立：
  *   T1 金丝雀（同拍同标签，撕裂即失配）/ 版本单调 / 结束时
  *   stats.pinned==0（线程态与 ISR 的 refcnt 加减无丢失更新）。 */
-#include <sdbus/sdbus.h>
+#include <sdbus/sdbus_ext.h>
 #include <stdio.h>
 #include <string.h>
 

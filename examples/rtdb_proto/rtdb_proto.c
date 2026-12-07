@@ -20,7 +20,7 @@
  * 本文件自带 port 覆盖（alloc/now_us），编译时不得链入
  * plat_default.c（见 CMakeLists rtdb_proto target）。
  */
-#include <sdbus/sdbus.h>
+#include <sdbus/sdbus_ext.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>

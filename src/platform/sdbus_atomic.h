@@ -49,4 +49,66 @@ static inline void sdbus_a_store_rel_ptr(sdbus_a_ptr* a, void* v)
 static inline void sdbus_a_store_rlx_ptr(sdbus_a_ptr* a, void* v)
 { atomic_store_explicit(a, v, memory_order_relaxed); }
 
+/* 观测计数（get_stats "任意线程"契约）：写者单线程累计 + 任意
+ * 读线程，无同步语义 → 全 relaxed（§7.1）
+ *
+ * 64bit 原子的平台分叉：宿主走 C11；Cortex-M 裸机（SDBUS_MCU_BARE，
+ * toolchain-cortex-m3 注入）无 64bit 原子指令亦无 libatomic —— 单核
+ * 契约（spec 03 O1）下以 PRIMASK 关中断包一层普通 u64 达成原子
+ * （写者/读者同核，含 ISR 读；关中断窗口 2-4 条指令）。
+ * 多核 MCU 误用 = 数据损坏，同 spec 03 §3 栅栏 */
+#ifdef SDBUS_MCU_BARE
+
+typedef uint64_t sdbus_a_u64;
+
+static inline uint32_t sdbus_mcu_irq_save(void)
+{
+    uint32_t pm;
+    __asm volatile ("mrs %0, primask" : "=r"(pm) :: "memory");
+    __asm volatile ("cpsid i" ::: "memory");
+    return pm;
+}
+
+static inline void sdbus_mcu_irq_restore(uint32_t pm)
+{ __asm volatile ("msr primask, %0" :: "r"(pm) : "memory"); }
+
+static inline uint64_t sdbus_a_load_rlx64(const sdbus_a_u64* a)
+{
+    uint32_t pm = sdbus_mcu_irq_save();
+    uint64_t v = *a;
+    sdbus_mcu_irq_restore(pm);
+    return v;
+}
+
+static inline void sdbus_a_store_rlx64(sdbus_a_u64* a, uint64_t v)
+{
+    uint32_t pm = sdbus_mcu_irq_save();
+    *a = v;
+    sdbus_mcu_irq_restore(pm);
+}
+
+static inline uint64_t sdbus_a_fetch_add_rlx64(sdbus_a_u64* a, uint64_t v)
+{
+    uint32_t pm = sdbus_mcu_irq_save();
+    uint64_t old = *a;
+    *a = old + v;
+    sdbus_mcu_irq_restore(pm);
+    return old;
+}
+
+#else  /* !SDBUS_MCU_BARE：宿主 C11 */
+
+typedef _Atomic uint64_t sdbus_a_u64;
+
+static inline uint64_t sdbus_a_load_rlx64(const sdbus_a_u64* a)
+{ return atomic_load_explicit(a, memory_order_relaxed); }
+
+static inline void sdbus_a_store_rlx64(sdbus_a_u64* a, uint64_t v)
+{ atomic_store_explicit(a, v, memory_order_relaxed); }
+
+static inline uint64_t sdbus_a_fetch_add_rlx64(sdbus_a_u64* a, uint64_t v)
+{ return atomic_fetch_add_explicit(a, v, memory_order_relaxed); }
+
+#endif /* SDBUS_MCU_BARE */
+
 #endif /* SDBUS_ATOMIC_H */

@@ -6,6 +6,7 @@
  *
  * 订阅对象在调用方存储（零堆分配），Core 不建订阅者列表——commit
  * 因此保持 O(1)，永不遍历订阅者（spec 05 §5）。 */
+#include <sdbus/sdbus_ext.h>
 #include "sdbus_internal.h"
 #include <string.h>
 
@@ -34,12 +35,17 @@ sdbus_status_t sdbus_sub_init(sdbus_t* bus, sdbus_sub_t* sub,
         if (v) sub->n_interest++;
     }
 
-    /* 用当前 front 的 seq 做基准。front 在 RUN 态必有发布版本
-     * （pool_init/reset 首部发布 seq=0），acquire 读与 state 检查
-     * 建 happens-before */
-    sdbuf_t* f = (sdbuf_t*)sdbus_a_load_acq_ptr(&bus->front);
-    sub->base_seq  = f->seq;
-    sub->last_seq  = f->seq;
+    /* 基准版本经 pin 协议读（§7.2 修复，兼封 §三.3 窗口）：refcnt
+     * 挡住回收 + 与发布 release 链建立 happens-before，seq 读无
+     * 竞争。pin 内部复核 state —— entry 检查到 pin 之间被
+     * deactivate 则 E_NOTRUN fail-fast，不留半填充的 sub */
+    uint32_t retries = 0;
+    sdbuf_t* f = sdbus_core_pin(bus, &retries);
+    if (!f) return SDBUS_E_NOTRUN;
+    uint64_t s0 = sdbus_a_load_rlx64(&f->seq);
+    sub->base_seq  = s0;
+    sub->last_seq  = s0;
+    sdbus_core_unpin(f);
     sub->mode      = (uint8_t)mode;
     sub->every_n   = every_n;
     sub->owner_bus = bus;
@@ -77,13 +83,14 @@ static int judge_due(sdbus_t* bus, sdbus_sub_t* sub, sdbuf_t* b,
     int changed = has_changes(bus, sub, b);
     int due;
     uint64_t skipped = 0;
+    uint64_t bseq = sdbus_a_load_rlx64(&b->seq);   /* pin 下稳定 */
 
     if (sub->mode == SDBUS_SUB_UPDATES) {
         due = changed;                      /* 不比较值，同值写入也是更新 */
-        if (due) skipped = b->seq - sub->last_seq - 1;
+        if (due) skipped = bseq - sub->last_seq - 1;
     } else {
         /* 周期相位以 base_seq 为原点（订阅建立时的版本），整数除法 */
-        uint64_t q_now  = (b->seq - sub->base_seq) / sub->every_n;
+        uint64_t q_now  = (bseq - sub->base_seq) / sub->every_n;
         uint64_t q_last = (sub->last_seq - sub->base_seq) / sub->every_n;
         due = (q_now > q_last);             /* 关注域未更新也交付 */
         if (due) skipped = q_now - q_last - 1;
@@ -91,7 +98,7 @@ static int judge_due(sdbus_t* bus, sdbus_sub_t* sub, sdbuf_t* b,
 
     if (meta) {
         memset(meta, 0, sizeof *meta);
-        meta->version.seq       = b->seq;
+        meta->version.seq       = bseq;
         meta->version.commit_ts = b->commit_ts;
         meta->delivered = due ? 1u : 0u;
         if (due) meta->skipped = skipped;
@@ -135,7 +142,7 @@ sdbus_status_t sdbus_poll_copy(sdbus_t* bus, sdbus_sub_t* sub,
      * 拷出不可能失败（容量已校验）→ 成功交付推进 last_seq */
     for (size_t k = 0; k < n; k++)
         sdbus_core_copy_out(bus, ents[k].dom, b, &ents[k].req, NULL);
-    sub->last_seq = b->seq;
+    sub->last_seq = sdbus_a_load_rlx64(&b->seq);
     sdbus_core_unpin(b);
     return SDBUS_OK;
 }
@@ -169,14 +176,14 @@ sdbus_status_t sdbus_poll_view(sdbus_t* bus, sdbus_sub_t* sub,
 
         sdbus_view_t vw;
         vw.dom        = dom;
-        vw.version.seq       = b->seq;
+        vw.version.seq       = sdbus_a_load_rlx64(&b->seq);
         vw.version.commit_ts = b->commit_ts;
         vw.value_buf  = b->data + dom->region.value_off;
         vw.ts         = (const uint32_t*)(b->data + dom->region.ts_off);
         vw.quality    = b->data + dom->region.quality_off;
         vw.n_points   = dom->n_points;
         vw.updated_this_seq =
-            (uint8_t)(b->seq != 0 && ds[i] == b->seq);
+            (uint8_t)(vw.version.seq != 0 && ds[i] == vw.version.seq);
         vw.changed = (uint8_t)(ds[i] > sub->last_seq);
 
         /* worst_quality = 本切片最差点质量。 */
@@ -187,7 +194,7 @@ sdbus_status_t sdbus_poll_view(sdbus_t* bus, sdbus_sub_t* sub,
 
         fn(&vw, udata);
     }
-    sub->last_seq = b->seq;
+    sub->last_seq = sdbus_a_load_rlx64(&b->seq);
     sdbus_core_unpin(b);
     return SDBUS_OK;
 }

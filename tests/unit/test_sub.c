@@ -3,7 +3,7 @@
  * 仍算更新、跳拍合并（不补发中间版本）、非关注域不触发、空 commit
  * 不触发更新订阅、校验零副作用（游标不动）、跨 re-freeze 代数失效、
  * 借用占住候选池时写者 E_BUSY（慢适配器纪律）。 */
-#include <sdbus/sdbus.h>
+#include <sdbus/sdbus_ext.h>
 #include <stdio.h>
 #include <string.h>
 

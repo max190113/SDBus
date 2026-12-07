@@ -54,7 +54,10 @@ typedef struct {
     uint32_t     magic;
     sdbus_a_u32  refcnt;      /* 读者 pin 计数：加 relaxed / 减 release */
     sdbus_a_u32  epoch;       /* 每次发布 +1，杀 ABA；发布 release */
-    uint64_t     seq;         /* 提交序号，单调 */
+    sdbus_a_u64  seq;         /* 提交序号，单调。写者 rlx 定稿；get_stats
+                                 诊断读非 front 的 pinned buffer —— "读到
+                                 refcnt>0 后 pin 可能过期、buffer 被回收
+                                 复写" 的 TOCTOU 窗口，故升格共享原子 */
     uint64_t     commit_ts;   /* ts_unit 粒度 */
     uint64_t     valid_thru;  /* 数据截至的提交序号（lazy 簿记，§5.1） */
     /* --- header end；cache line 对齐随 P2/O8 --- */
@@ -110,15 +113,17 @@ struct sdbus_s {
     /* —— 数据面（freeze 建立）—— 跨线程共享仅 front 一个指针字 */
     sdbuf_t**          pool;            /* [pool_n] */
     sdbus_a_ptr        front;           /* 当前已发布版本（原子） */
-    sdbuf_t*           back;            /* 在写版本（宿主私有） */
+    sdbus_a_ptr        back;            /* 在写版本（写者串行 rlx，
+                                           get_stats 任意线程观测） */
     uint64_t           seq_gen;
     uint32_t           pub_gen;          /* 每次成功 freeze 递增，废弃旧订阅 */
     uint64_t           last_dirty[SDBUS_MAX_DOMAINS]; /* 每域最后写入的提交序号 */
     uint8_t            dirty[SDBUS_MAX_DOMAINS];      /* 本拍已写，一域一字节 */
-    /* —— 观测计数（P3）—— n_retries 读者线程累计须原子，其余宿主私有 */
+    /* —— 观测计数（P3）—— 全 relaxed 原子（get_stats “任意线程”
+     *     契约）：n_retries 读者累计、n_commits/n_busy 写者累计 */
     sdbus_a_u32        n_retries;   /* pin 双校验重试累计 */
-    uint64_t           n_commits;   /* 成功 commit 累计 */
-    uint32_t           n_busy;      /* commit E_BUSY 累计 */
+    sdbus_a_u64        n_commits;   /* 成功 commit 累计 */
+    sdbus_a_u32        n_busy;      /* commit E_BUSY 累计 */
     /* —— 静态 schema（P4）——域表所有权：
      *     1 = freeze_static 装配，types/pnames 指外部 const 布局表，
      *         destroy 不 free；动态 register 已被前置拒绝 */

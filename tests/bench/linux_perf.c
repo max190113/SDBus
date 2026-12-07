@@ -206,17 +206,18 @@ int main(int argc, char **argv)
           " | concurrent WRITER_CPU READER_CPU...");
     int read_only = strcmp(argv[1], "read") == 0;
     int concurrent = strcmp(argv[1], "concurrent") == 0;
-    int full_replace = strcmp(argv[1], "full-replace") == 0;
+    /* replace 模式保留为别名：原 replace_domain 幽灵 API
+     * （声明未实现）已并入 packed 写，ent 通道全帧走 write_frame */
+    int full = strcmp(argv[1], "full") == 0 ||
+               strcmp(argv[1], "full-replace") == 0;
     int sparse_replace = strcmp(argv[1], "sparse-replace") == 0;
-    int full = strcmp(argv[1], "full") == 0 || full_replace;
     check(read_only || concurrent || full || sparse_replace ||
               strcmp(argv[1], "sparse") == 0,
           "unknown workload");
     check(argc == (concurrent ? 2 + READERS + 1 : 3), "wrong CPU argument count");
     reader_count = concurrent ? READERS : 0;
     dirty_domains = full ? DOMAINS : 2;
-    write_domain = full_replace || sparse_replace ? sdbus_replace_domain
-                                                  : sdbus_write_frame;
+    write_domain = sdbus_write_frame;
     writer.cpu = parse_cpu(argv[2]);
     for (unsigned i = 0; i < reader_count; ++i)
         readers[i].cpu = parse_cpu(argv[3 + i]);

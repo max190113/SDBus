@@ -11,7 +11,7 @@
  *
  * 组织与 test_p2 相同：一份源码两 target —— TSan（并发序）+
  * ASan+UBSan（内存/骨架）。tick 计数驱动、无 sleep 依赖，CI 稳定。 */
-#include <sdbus/sdbus.h>
+#include <sdbus/sdbus_ext.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>

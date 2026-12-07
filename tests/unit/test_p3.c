@@ -1,7 +1,7 @@
 /* SDBus P3 测试 — 观测接口与点名（spec 02 §6/§10：T11/T18 + stats/validate/
  * dump + 点名决策落地）
  * 白盒部分：直接 include internal 触发分层自校验的被踩坏路径。 */
-#include <sdbus/sdbus.h>
+#include <sdbus/sdbus_ext.h>
 #include "sdbus_internal.h"
 #include <stdio.h>
 #include <string.h>

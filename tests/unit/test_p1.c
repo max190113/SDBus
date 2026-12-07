@@ -196,6 +196,36 @@ static void t15_types(void)
     /* 合法写入不受影响 */
     CHECK(wr_u16(b, cell, 0, 5) == SDBUS_OK, "valid write ok");
     CHECK(sdbus_commit(b) == SDBUS_OK, "commit ok");
+
+    /* §7 零副作用：前好后坏批次整批拒绝，staging 无残留 */
+    sdbus_wr_ent_t mix[2] = {
+        { .index = 0, .type = SDBUS_T_U16, .val.u16 = 99,
+          .ts = 9, .quality = 9 },
+        { .index = 3, .type = SDBUS_T_U16, .val.u16 = 1,
+          .ts = 9, .quality = 9 },
+    };
+    CHECK(sdbus_write_frame(b, cell, mix, 2) == SDBUS_E_RANGE,
+          "batch rejected as a whole");
+    CHECK(sdbus_write_frame(b, cell, NULL, 0) == SDBUS_E_INVAL,
+          "NULL ents rejected");
+    CHECK(sdbus_write_frame(b, cell, mix, 0) == SDBUS_OK,
+          "empty batch is a no-op");
+    CHECK(sdbus_commit(b) == SDBUS_OK, "commit after rejected batch");
+    uint16_t cv[3];
+    sdbus_read_req_t r = { .value_buf = cv, .value_cap = sizeof cv };
+    sdbus_read_meta_t m;
+    CHECK(sdbus_read(b, cell, &r, &m) == SDBUS_OK, "read after commit");
+    CHECK(cv[0] == 5, "clean staging: rejected batch left no residue");
+
+    /* dirty 场景：本拍已合法写入后批次被拒 → 已写内容照常发布，
+     * 拒绝批的前段条目不得混入（历史 bug：边校验边写） */
+    CHECK(wr_u16(b, cell, 2, 7) == SDBUS_OK, "valid write 2");
+    CHECK(sdbus_write_frame(b, cell, mix, 2) == SDBUS_E_RANGE,
+          "second rejected batch");
+    CHECK(sdbus_commit(b) == SDBUS_OK, "commit 2");
+    CHECK(sdbus_read(b, cell, &r, &m) == SDBUS_OK, "read 2");
+    CHECK(cv[0] == 5 && cv[2] == 7,
+          "dirty staging: rejected batch left no residue");
     sdbus_destroy(b);
 }
 
@@ -225,6 +255,92 @@ static void t_pool(void)
     sdbus_destroy(b);
 }
 
+/* 1.1 回归：值区未 4 对齐域（3×U16，值区后 2B padding）
+ * 三条 staging 拷贝路径都不得截断 quality[] 尾部（原
+ * REGION_BYTES 漏算对齐填充）；顺带覆盖 write_packed /
+ * replace_packed（审前 §10.2：公开 API 零调用盲区） */
+static void t_region_tail(void)
+{
+    static const sdbus_point_desc_t k_pad[] = {
+        { "u0", SDBUS_T_U16 }, { "u1", SDBUS_T_U16 },
+        { "u2", SDBUS_T_U16 },
+    };
+    static const sdbus_point_desc_t k_oth[] = {
+        { "f0", SDBUS_T_F32 }, { "f1", SDBUS_T_F32 },
+    };
+    sdbus_t* b = sdbus_create(&(sdbus_config_t){ .pool_n = 4 });
+    CHECK(b != NULL, "rt create");
+    sdbus_domain_t pad = sdbus_register_domain(
+        b, &(sdbus_domain_desc_t){ .name = "pad" });
+    sdbus_domain_t oth = sdbus_register_domain(
+        b, &(sdbus_domain_desc_t){ .name = "oth" });
+    CHECK(pad && oth, "rt register");
+    CHECK(sdbus_register_points(b, pad, k_pad, 3) == SDBUS_OK, "rt pts pad");
+    CHECK(sdbus_register_points(b, oth, k_oth, 2) == SDBUS_OK, "rt pts oth");
+    CHECK(sdbus_freeze(b) == SDBUS_OK, "rt freeze");
+
+    uint16_t v[3]; uint32_t ts[3]; uint8_t q[3];
+    sdbus_read_req_t r = { .value_buf = v, .value_cap = sizeof v,
+                           .ts_buf = ts, .quality_buf = q };
+
+    /* 路径①：全部点带非零 quality 写入并 commit */
+    sdbus_wr_ent_t e[3];
+    for (int i = 0; i < 3; i++) {
+        e[i].index = (uint32_t)i; e[i].type = SDBUS_T_U16;
+        e[i].val.u16 = 0x10 + (uint16_t)i;
+        e[i].ts = 7; e[i].quality = 0xA0 + (uint8_t)i;
+    }
+    CHECK(sdbus_write_frame(b, pad, e, 3) == SDBUS_OK, "rt wr pad");
+    CHECK(sdbus_commit(b) == SDBUS_OK, "rt c1");
+
+    /* 路径②：隔拍只写 oth → pad 走 commit gap-copy 补拷
+     * （修复前此处丢 pad 尾部 2 个点的 quality） */
+    sdbus_wr_ent_t eo[2];
+    for (int i = 0; i < 2; i++) {
+        eo[i].index = (uint32_t)i; eo[i].type = SDBUS_T_F32;
+        eo[i].val.f32 = 0.5f * i; eo[i].ts = 8; eo[i].quality = 1;
+    }
+    CHECK(sdbus_write_frame(b, oth, eo, 2) == SDBUS_OK, "rt wr oth");
+    CHECK(sdbus_commit(b) == SDBUS_OK, "rt c2");
+    CHECK(sdbus_read(b, pad, &r, NULL) == SDBUS_OK, "rt read gap");
+    for (int i = 0; i < 3; i++)
+        CHECK(v[i] == 0x10 + i && ts[i] == 7 && q[i] == 0xA0 + i,
+              "rt gap-copy tail intact");
+
+    /* 路径③：back 落后 front 时写 pad 单点 → write_frame lazy 还原 */
+    CHECK(sdbus_write_frame(b, oth, eo, 2) == SDBUS_OK, "rt wr oth2");
+    sdbus_wr_ent_t e1 = { .index = 0, .type = SDBUS_T_U16,
+                          .val.u16 = 0x99, .ts = 9, .quality = 0xB0 };
+    CHECK(sdbus_write_frame(b, pad, &e1, 1) == SDBUS_OK, "rt lazy pad");
+    CHECK(sdbus_commit(b) == SDBUS_OK, "rt c3");
+    CHECK(sdbus_read(b, pad, &r, NULL) == SDBUS_OK, "rt read lazy");
+    CHECK(v[0] == 0x99 && ts[0] == 9 && q[0] == 0xB0, "rt lazy point0");
+    CHECK(v[1] == 0x11 && ts[1] == 7 && q[1] == 0xA1, "rt lazy point1");
+    CHECK(v[2] == 0x12 && ts[2] == 7 && q[2] == 0xA2, "rt lazy point2");
+
+    /* 路径④：write_packed 部分覆盖（内部含 lazy 还原） */
+    uint16_t pv[2] = { 0x21, 0x22 };
+    CHECK(sdbus_write_packed(b, pad, 1, 2, pv, sizeof pv, 10, 0xC1)
+              == SDBUS_OK, "rt packed");
+    CHECK(sdbus_commit(b) == SDBUS_OK, "rt c4");
+    CHECK(sdbus_read(b, pad, &r, NULL) == SDBUS_OK, "rt read packed");
+    CHECK(v[0] == 0x99 && ts[0] == 9 && q[0] == 0xB0, "rt packed keep0");
+    CHECK(v[1] == 0x21 && v[2] == 0x22 && ts[1] == 10 && ts[2] == 10
+              && q[1] == 0xC1 && q[2] == 0xC1, "rt packed new12");
+
+    /* 路径⑤：replace_packed 全量覆盖 */
+    uint16_t rv[3] = { 0x31, 0x32, 0x33 };
+    CHECK(sdbus_replace_packed(b, pad, rv, sizeof rv, 11, 0xD5)
+              == SDBUS_OK, "rt replace");
+    CHECK(sdbus_commit(b) == SDBUS_OK, "rt c5");
+    CHECK(sdbus_read(b, pad, &r, NULL) == SDBUS_OK, "rt read replace");
+    for (int i = 0; i < 3; i++)
+        CHECK(v[i] == 0x31 + i && ts[i] == 11 && q[i] == 0xD5,
+              "rt replace all");
+
+    sdbus_destroy(b);
+}
+
 int main(void)
 {
     t_init_version();
@@ -233,6 +349,7 @@ int main(void)
     t13_sparse();
     t15_types();
     t_pool();
+    t_region_tail();
     if (g_fail) { printf("%d FAILURES\n", g_fail); return 1; }
     printf("P1 tests: all passed\n");
     return 0;
