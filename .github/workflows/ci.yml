@@ -44,7 +44,7 @@ jobs:
   cortex-m3:
     name: Cortex-M3 C${{ matrix.standard }} schema=${{ matrix.schema }}
     runs-on: ubuntu-22.04
-    timeout-minutes: 15
+    timeout-minutes: 8
     strategy:
       matrix:
         standard: [11, 99]
@@ -52,10 +52,19 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Cache apt archives
+        uses: actions/cache@v4
+        with:
+          path: ~/apt-archives
+          key: apt-${{ runner.os }}-22.04-cm3-v1
+
       - name: Install toolchain
         run: |
-          sudo apt-get update -o Acquire::Retries=5
-          sudo apt-get install -y -o Acquire::Retries=5 \
+          mkdir -p ~/apt-archives/partial
+          sudo apt-get update -o Acquire::Retries=5 -o Acquire::http::Timeout=30
+          sudo apt-get install -y --no-install-recommends \
+            -o Acquire::Retries=5 -o Acquire::http::Timeout=30 \
+            -o Dir::Cache::archives="$HOME/apt-archives" \
             gcc-arm-none-eabi libnewlib-arm-none-eabi qemu-system-arm
 
       - name: Configure
@@ -88,15 +97,24 @@ jobs:
     # 诊断两连），22.04 的 apt 状态长期稳定
     name: AArch64 cross + qemu-user
     runs-on: ubuntu-22.04
-    timeout-minutes: 15
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v5
 
+      - name: Cache apt archives
+        uses: actions/cache@v4
+        with:
+          path: ~/apt-archives
+          key: apt-${{ runner.os }}-22.04-arm-v1
+
       - name: Install toolchain
         run: |
-          sudo apt-get update -o Acquire::Retries=5
-          sudo apt-get install -y -o Acquire::Retries=5 \
-              gcc-aarch64-linux-gnu qemu-user-static
+          mkdir -p ~/apt-archives/partial
+          sudo apt-get update -o Acquire::Retries=5 -o Acquire::http::Timeout=30
+          sudo apt-get install -y --no-install-recommends \
+            -o Acquire::Retries=5 -o Acquire::http::Timeout=30 \
+            -o Dir::Cache::archives="$HOME/apt-archives" \
+            gcc-aarch64-linux-gnu qemu-user-static
 
       - name: Configure
         run: >
