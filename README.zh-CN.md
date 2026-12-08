@@ -39,8 +39,26 @@ cmake -S . -B build && cmake --build build -j
 cd build && ctest
 ```
 
-平台形态：`-DSDBUS_PLAT=c11|mcu`；静态 schema 产品：
+平台由 toolchain 选择：宿主默认 port，Cortex-M3 使用
+`-DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-cortex-m3.cmake`。静态 schema 产品：
 `-DSDBUS_CFG_STATIC_SCHEMA=1`（register 族返 ENOTSUP，布局走生成表）。
+只编库用 `-DBUILD_TESTING=OFF`，不构建测试、示例、BSP，也不运行生成器。
+
+裸机构建未指定 C 标准时优先用 C11 原子，不支持则自动回退到 GNU99；
+也可用 `-DCMAKE_C_STANDARD=99` 显式选择。GNU99 路径要求编译器支持
+`__atomic`（GCC 4.7 起），内存序不变。Cortex-M 的 64 位计数仍由
+关中断保护，不依赖 64 位原子库。
+
+编译期配置入口为[独立头文件](include/sdbus/sdbus_cfg.h)，不依赖 CMake
+也能直接使用默认值。自定义时，为库和应用的**全部编译单元**统一定义
+`SDBUS_CONFIG_HEADER="project_sdbus_cfg.h"`，在该项目头中覆盖配置；
+`SDBUS_CFG_STATIC_SCHEMA` 始终使用数值 `0/1`。
+
+CMake 支持 `SDBUS_NAME_MAX`、`SDBUS_MAX_DOMAINS`、`SDBUS_POOL_N`、
+`SDBUS_MCU_CPU_HZ`、`SDBUS_MCU_ARENA` 配置项。链接 `sdbus` target
+会自动继承构建配置；名称/域数/池大小与库冲突时编译报错。
+尤其 `SDBUS_MAX_DOMAINS` 会改变公共订阅结构体布局，调整后必须同时重编库和应用。
+非 CMake 工程运行生成器时，用 `--name-max` 与配置中的名称上限保持一致。
 
 **本机跑 ASan 目标前必读**：`docs/testing.md` §ASLR——高熵随机化
 会让 ASan 概率性挂死刷屏，项目内统一 `setarch $(uname -m) -R ctest`。
@@ -60,9 +78,9 @@ cd build && ctest
 | `docs/testing.md` | 构建/测试操作手册 |
 | `docs/dev-log.md` | 开发精髓：权衡点 / 亮点 / 踩坑 |
 
-## 测试矩阵（ctest 10 项）
+## 主要测试
 
-p0（骨架）· p1（数据面）· p2/p2_tsan（并发+TSan）· p3（观测）·
+p0（骨架）· p1/p1_gnu99（数据面）· p2/p2_tsan（并发+TSan）· p3（观测）·
 p4（静态 schema golden）· p4s（静态配置整库编译）· example ·
 rtdb_proto / rtdb_crash（跨进程 + 对端崩溃）。
 

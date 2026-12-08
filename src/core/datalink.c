@@ -42,8 +42,8 @@ sdbus_status_t sdbus_pool_init(sdbus_t* bus)
          * 三者一致 → 从未写过的域发布全零（合法快照），绝不发布残渣 */
         memset(b, 0, SDBUF_TOTAL(bus));
         b->magic = SDBUS_BUF_MAGIC;
-        atomic_init(&b->refcnt, 0);
-        atomic_init(&b->epoch, 0);
+        sdbus_a_init32(&b->refcnt, 0);
+        sdbus_a_init32(&b->epoch, 0);
         sdbus_a_store_rlx64(&b->seq, 0); /* init 走 port 层（MCU 无 64bit
                                             原子指令，见 sdbus_atomic.h） */
         bus->pool[i] = b;
@@ -100,8 +100,8 @@ sdbus_status_t sdbus_pool_reset(sdbus_t* bus)
         sdbuf_t* b = bus->pool[i];
         memset(b, 0, SDBUF_TOTAL(bus));   /* 此刻无任何并发访问者 */
         b->magic = SDBUS_BUF_MAGIC;
-        atomic_init(&b->refcnt, 0);
-        atomic_init(&b->epoch, 0);
+        sdbus_a_init32(&b->refcnt, 0);
+        sdbus_a_init32(&b->epoch, 0);
         sdbus_a_store_rlx64(&b->seq, 0);   /* 同 pool_init：port 层初始化 */
     }
     bus->seq_gen = 0;

@@ -32,7 +32,7 @@ uint64_t sdbus_fnv1a64(const char* s, size_t len)
 }
 
 /* 合法性校验 handle：bus 活、域表在界内、magic 对（T8） */
-sdbus_status_t sdbus_domain_check_impl(sdbus_t* bus, sdbus_domain_t dom,
+sdbus_status_t sdbus_domain_check(sdbus_t* bus, sdbus_domain_t dom,
                                  uint32_t need_state)
 {
     if (!bus || bus->magic != SDBUS_BUS_MAGIC) return SDBUS_E_INVAL;
@@ -46,18 +46,11 @@ sdbus_status_t sdbus_domain_check_impl(sdbus_t* bus, sdbus_domain_t dom,
     return SDBUS_OK;
 }
 
-/* 域对象位于 domains[] 槽位 → id 与下标隐含一致；T8 反例靠 magic + 界内 */
-sdbus_status_t sdbus_domain_check(sdbus_t* bus, sdbus_domain_t dom,
-                                  uint32_t need_state)
-{
-    return sdbus_domain_check_impl(bus, dom, need_state);
-}
-
 /* ---- BUILD 期注册（动态模式） ---- */
 sdbus_domain_t sdbus_register_domain(sdbus_t* bus,
                                      const sdbus_domain_desc_t* desc)
 {
-#ifdef SDBUS_CFG_STATIC_SCHEMA
+#if SDBUS_CFG_STATIC_SCHEMA
     (void)bus; (void)desc;
     return NULL;                        /* ENOTSUP 语义，spec 02 §13-3 */
 #else
@@ -85,11 +78,11 @@ sdbus_domain_t sdbus_register_domain(sdbus_t* bus,
 sdbus_status_t sdbus_register_points(sdbus_t* bus, sdbus_domain_t dom,
                                      const sdbus_point_desc_t* pts, size_t n)
 {
-#ifdef SDBUS_CFG_STATIC_SCHEMA
+#if SDBUS_CFG_STATIC_SCHEMA
     (void)bus; (void)dom; (void)pts; (void)n;
     return SDBUS_E_NOTSUP;
 #else
-    sdbus_status_t rc = sdbus_domain_check_impl(bus, dom, SDBUS_S_BUILD);
+    sdbus_status_t rc = sdbus_domain_check(bus, dom, SDBUS_S_BUILD);
     if (rc) return rc;
     if (dom->n_points) return SDBUS_E_INVAL;      /* 重复注册 */
     if (!pts || n == 0) return SDBUS_E_INVAL;

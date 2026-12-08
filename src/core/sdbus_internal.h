@@ -23,15 +23,15 @@ typedef struct {
 /* ---- 域对象（opaque handle 本体，spec 02 §3.2；freeze 后全只读） ---- */
 struct sdbus_domain_s {
     uint32_t              magic;
-    char                  name[SDBUS_NAME_MAX];
     uint32_t              id;        /* freeze 期分配 */
     uint32_t              n_points;
+    char                  name[SDBUS_NAME_MAX];
     const sdbus_type_t*   types;     /* 每点类型（freeze 期定稿只读表） */
     char*                 names_blob;/* 点名打包 blob（register 期拷贝定稿，
                                         一整块连续，每点只花 strlen+1 字节） */
     const char* const*    pnames;    /* [n_points] 指向 blob 内各名；
                                         静态 schema 模式可为 NULL */
-    sdbus_region_t        region;    /* 全零（域内布局已含绝对偏移） */
+    sdbus_region_t        region;    /* 域内布局已含绝对偏移 */
 };
 
 /* ---- 定长名字表槽（spec 02 §9） ---- */
@@ -60,11 +60,13 @@ typedef struct {
                                  复写" 的 TOCTOU 窗口，故升格共享原子 */
     uint64_t     commit_ts;   /* ts_unit 粒度 */
     uint64_t     valid_thru;  /* 数据截至的提交序号（lazy 簿记，§5.1） */
-    /* --- header end；cache line 对齐随 P2/O8 --- */
     uint8_t      data[];      /* 全域区段连续（布局见 sdbus_region_t）
                                  尾部附加 uint64_t dseq[] 与 last_update_ts[]
                                  （按域版本化新鲜度） */
 } sdbuf_t;
+
+/* GNU99-compatible check: data and its trailing uint64_t arrays share 8-byte alignment. */
+typedef char sdbuf_data_alignment_check[offsetof(sdbuf_t, data) % 8u == 0 ? 1 : -1];
 
 /* 读与订阅共用的 pin/copy 路径。 */
 sdbuf_t* sdbus_core_pin(sdbus_t* bus, uint32_t* retries);
@@ -88,11 +90,11 @@ sdbus_status_t sdbus_core_copy_out(const sdbus_t* bus,
 
 /* ---- 快照句柄（spec 02 §5.5；跨拍长持有） ---- */
 #define SDBUS_SNAP_MAGIC UINT32_C(0x534E4150)  /* 'SNAP' */
-typedef struct sdbus_snapshot_s {
+struct sdbus_snapshot_s {
     uint32_t magic;
     sdbus_t* bus;
     sdbuf_t* buf;
-} sdbus_snapshot_t;
+};
 
 /* ---- 实例（spec 02 §3.4） ---- */
 struct sdbus_s {
@@ -102,32 +104,34 @@ struct sdbus_s {
                                            domains 布局/池/front 先行），
                                            API 入口 acquire 检查（§7a：BUILD
                                            态新读者挡在 pin 之前） */
-    sdbus_domain_t     domains;         /* [n_domains] */
+    uint32_t           pub_gen;         /* 每次成功 freeze 递增，废弃旧订阅 */
+    uint32_t           pool_n_cfg;      /* create 期定死，跨 re-freeze 不变 */
+    sdbus_ts_unit_t    ts_unit;
+    uint8_t            static_layout;  /* 静态 schema 的域表不由实例释放 */
+
     size_t             n_domains;
+    sdbus_domain_t     domains;         /* [n_domains] */
     sdbus_nametab_t    names;           /* freeze 构建，只读 */
     size_t             data_size;       /* 全域区段拼接总大小 */
     size_t             pool_total;      /* 建池时单 buffer 总字节数
                                            （reset 判断布局是否变化） */
-    sdbus_ts_unit_t    ts_unit;
-    uint32_t           pool_n_cfg;      /* create 期定死，跨 re-freeze 不变 */
-    /* —— 数据面（freeze 建立）—— 跨线程共享仅 front 一个指针字 */
+
+    /* —— 数据面（freeze 建立）—— */
     sdbuf_t**          pool;            /* [pool_n] */
     sdbus_a_ptr        front;           /* 当前已发布版本（原子） */
     sdbus_a_ptr        back;            /* 在写版本（写者串行 rlx，
                                            get_stats 任意线程观测） */
     uint64_t           seq_gen;
-    uint32_t           pub_gen;          /* 每次成功 freeze 递增，废弃旧订阅 */
-    uint64_t           last_dirty[SDBUS_MAX_DOMAINS]; /* 每域最后写入的提交序号 */
-    uint8_t            dirty[SDBUS_MAX_DOMAINS];      /* 本拍已写，一域一字节 */
+
     /* —— 观测计数（P3）—— 全 relaxed 原子（get_stats “任意线程”
      *     契约）：n_retries 读者累计、n_commits/n_busy 写者累计 */
-    sdbus_a_u32        n_retries;   /* pin 双校验重试累计 */
     sdbus_a_u64        n_commits;   /* 成功 commit 累计 */
+    sdbus_a_u32        n_retries;   /* pin 双校验重试累计 */
     sdbus_a_u32        n_busy;      /* commit E_BUSY 累计 */
-    /* —— 静态 schema（P4）——域表所有权：
-     *     1 = freeze_static 装配，types/pnames 指外部 const 布局表，
-     *         destroy 不 free；动态 register 已被前置拒绝 */
-    uint8_t            static_layout;
+
+    /* —— 每域提交簿记（与 n_domains 同索引）—— */
+    uint64_t           last_dirty[SDBUS_MAX_DOMAINS]; /* 最后写入的提交序号 */
+    uint8_t            dirty[SDBUS_MAX_DOMAINS];      /* 本拍已写，一域一字节 */
 };
 
 /* ---- 内部工具 ---- */
@@ -135,8 +139,6 @@ uint64_t sdbus_fnv1a64(const char* s, size_t len);
 size_t   sdbus_type_size(sdbus_type_t t);
 sdbus_status_t sdbus_domain_check(sdbus_t* bus, sdbus_domain_t dom,
                                   uint32_t need_state /* 0=任意 */);
-sdbus_status_t sdbus_domain_check_impl(sdbus_t* bus, sdbus_domain_t dom,
-                                       uint32_t need_state); /* builder.c */
 sdbus_status_t sdbus_nametab_build(sdbus_t* bus);
 sdbus_status_t sdbus_pool_init(sdbus_t* bus);   /* datalink.c：首次 freeze */
 sdbus_status_t sdbus_pool_reset(sdbus_t* bus);  /* re-freeze 复用池（§7a） */

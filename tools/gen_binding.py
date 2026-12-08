@@ -29,7 +29,6 @@ CT_TYPE = {t: "SDBUS_T_" + t for t in TYPE_SIZE}
 CT_RET = {"BOOL": "uint8_t", "U16": "uint16_t", "I16": "int16_t",
           "U32": "uint32_t", "I32": "int32_t", "F32": "float",
           "F64": "double", "BLOB8": "uint64_t"}
-NAME_MAX = 32          # 与 sdbus_cfg.h SDBUS_NAME_MAX 保持一致
 
 
 def fail(msg):
@@ -60,7 +59,7 @@ def load_schema(path):
         return json.load(f)
 
 
-def validate(sch):
+def validate(sch, name_max):
     if not isinstance(sch, dict) or "domains" not in sch:
         fail("点表需为对象且含 'domains' 数组")
     if not sch["domains"]:
@@ -68,8 +67,8 @@ def validate(sch):
     seen_dom = set()
     for d in sch["domains"]:
         name = d.get("name", "")
-        if not name or len(name) >= NAME_MAX:
-            fail("域名非法或超长（<%d 字节）: %r" % (NAME_MAX, name))
+        if not name or len(name.encode("utf-8")) >= name_max:
+            fail("域名非法或超长（<%d 字节）: %r" % (name_max, name))
         if name in seen_dom:
             fail("域名重复: %r" % name)
         seen_dom.add(name)
@@ -79,7 +78,7 @@ def validate(sch):
         seen = set()
         for p in pts:
             pn = p.get("name", "")
-            if not pn or len(pn) >= NAME_MAX:
+            if not pn or len(pn.encode("utf-8")) >= name_max:
                 fail("点名非法或超长: %r" % pn)
             if pn in seen:
                 fail("域 %r 内点名重复: %r" % (name, pn))
@@ -251,12 +250,16 @@ def main():
     ap.add_argument("schema", help="点表文件（.json 必收；.yaml 需 PyYAML）")
     ap.add_argument("-o", "--outdir", default=".", help="输出目录")
     ap.add_argument("--name", default=None, help="schema 名（默认取点表的 schema 字段）")
+    ap.add_argument("--name-max", type=int, default=32,
+                    help="SDBUS_NAME_MAX（含 NUL，默认 32）")
     a = ap.parse_args()
 
     sch = load_schema(a.schema)
     if not isinstance(sch, dict):
         fail("点表顶层必须是对象")
-    validate(sch)
+    if a.name_max < 2:
+        fail("--name-max 必须 >= 2")
+    validate(sch, a.name_max)
     name = a.name or sch.get("schema")
     if not name:
         fail("缺少 schema 名（--name 或点表 'schema' 字段）")

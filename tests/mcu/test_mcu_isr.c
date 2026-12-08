@@ -1,4 +1,4 @@
-/* SDBus 裸机单核抢占测试（SDBUS_PLAT=mcu，qemu-system-arm mps2-an385）
+/* SDBus 裸机单核抢占测试（Cortex-M3 toolchain，qemu-system-arm mps2-an385）
  *
  * 单核上真实存在的并发形态不是多线程，而是"线程态被 ISR 抢占"：
  *   - 主循环：写者（write_frame + commit）兼线程态读者（sdbus_read）；

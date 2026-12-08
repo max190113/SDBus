@@ -1,7 +1,6 @@
 # AArch64 交叉 + qemu-user 验证 toolchain
 # 用法：
-#   cmake -S . -B build-arm -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-aarch64.cmake \
-#         -DSDBUS_PLAT=mcu
+#   cmake -S . -B build-arm -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-aarch64.cmake
 #   cmake --build build-arm -j && cd build-arm && ctest
 # 说明：
 #   - gcc 9.4（与宿主 gcc-9 同代，告警面一致）

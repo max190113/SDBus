@@ -6,11 +6,13 @@
 
 void* sdbus_plat_alloc(size_t n, size_t align)
 {
-    /* 对齐 ≤ malloc 既有保证（max_align_t，含 align=0）直接 malloc；
-     * 更大对齐走 posix_memalign —— 修复 §7.3：不再丢弃 align 参数
-     * （契约-实现断裂是 UB 温床）。巨页/静态段属 port 覆盖位
-     * （spec 03 O5），不进默认实现。 */
-    if (align <= _Alignof(max_align_t)) return malloc(n);
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+    const size_t malloc_align = _Alignof(max_align_t);
+#else
+    /* C99 无 max_align_t；大于指针大小的对齐交给 posix_memalign。 */
+    const size_t malloc_align = sizeof(void*);
+#endif
+    if (align <= malloc_align) return malloc(n);
     void* p = NULL;
     return (posix_memalign(&p, align, n) == 0) ? p : NULL;
 }

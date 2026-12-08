@@ -29,10 +29,10 @@ fi
 OUT=$BIN_DIR/tsan
 mkdir -p "$OUT"
 
-# 库源：core 全量 + hosted 平台（对齐 CMake SDBUS_PLAT=c11 的清单）
+# 库源：core 全量 + hosted 平台（对齐 CMake 的宿主源文件清单）
 CORE_SRCS=$(find "$SRC_DIR/src/core" -name '*.c' | LC_ALL=C sort
             find "$SRC_DIR/src/platform" -maxdepth 1 \
-                 \( -name 'plat_default.c' -o -name 'plat_c11.c' \) \
+                 -name 'plat_default.c' \
                  | LC_ALL=C sort)
 
 INC="-I$SRC_DIR/include -I$BIN_DIR/generated -I$SRC_DIR/src/core -I$SRC_DIR/src/platform"
@@ -51,6 +51,7 @@ for t in "$SRC_DIR"/tests/concurrency/*.c; do
     # shellcheck disable=SC2086
     "$CC_BIN" -std=gnu11 -g -O1 -fsanitize=thread \
         -DSDBUS_TEST_TSAN=1 -Wall -Wextra \
+        '-DSDBUS_CONFIG_HEADER="sdbus/sdbus_build_cfg.h"' \
         $INC "$t" $CORE_SRCS -o "$bin" -lpthread
     echo "== run $bin (TSan) =="
     # shellcheck disable=SC2086

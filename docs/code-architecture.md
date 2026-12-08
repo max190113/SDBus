@@ -59,19 +59,25 @@ tests/              unit（单线程）/ concurrency（多线程）/ mcu / bench
 ### 3.2 sdbuf_t —— 版本缓冲
 
 ```
-[magic|refcnt|epoch|seq|commit_ts|valid_thru] header（cache line 对齐）
-[data 全域区段连续] [dseq[] 每域版本] [last_update_ts[] 每点新鲜度]
+[magic|refcnt|epoch|seq|commit_ts|valid_thru] header
+[data 全域区段连续] [对齐填充] [dseq[] 每域版本] [last_update_ts[] 每域新鲜度]
 ```
 
 - `epoch`：每次发布 +1，**杀 ABA**（buffer 回收复用后指针相同内容已变）
 - `refcnt`：读者 pin 计数，**加 relaxed / 减 release**
 - `valid_thru`：数据截至的提交序号，lazy 簿记的另一半
 - `seq`：升格为共享原子——get_stats 诊断读非 front 的 pinned buffer 存在 TOCTOU 窗口
+- `data` 起点和尾部两个 `uint64_t` 数组均须保持 8 字节对齐；不对内部结构使用 `packed`。
 
 ### 3.3 布局（sdbus_domain_t.region）
 
 域内三段：`value_off`（点序紧密排列，按最大类型对齐）/ `ts_off`（每点 u32）/ `quality_off`（每点 u8）。
 域间 8 对齐拼接成 `data_size`。
+
+域对象按标识/尺寸、名称、类型与名称表、区域布局分组；实例按生命周期/配置、
+域与布局、版本池、观测计数、逐域提交簿记分组。各组内兼顾自然对齐与填充，
+名字表的容量、探测掩码、已用槽计数等元数据集中放在槽指针之前。公开结构体
+的字段顺序不变。
 
 ## 4. 必读协议一：pin/epoch 无锁读（`reader.c` L8-45）
 
@@ -191,11 +197,18 @@ stateDiagram-v2
 | 件 | 角色 |
 |---|---|
 | `sdbus_plat.h` | Port 契约 P0：`plat_alloc/free` + `plat_now_us`，全文 20 行 |
-| `sdbus_atomic.h` | 原子窄接口：宿主 C11 stdatomic；`SDBUS_MCU_BARE`（toolchain-cortex-m3 注入）时 u64 原子降级为 PRIMASK 关中断包普通 u64（Cortex-M 无 64 位原子指令） |
+| `sdbus_atomic.h` | 原子窄接口：C11 `stdatomic` 或 GNU `__atomic`，内存序相同；`SDBUS_MCU_BARE`（toolchain-cortex-m3 注入）时 u64 仍由 PRIMASK 关中断保护 |
 | `plat_default.c` | 宿主 correct-but-slow：posix_memalign + CLOCK_MONOTONIC |
-| `plat_mcu.c` | 裸机（mps2-an385）：512KB 静态 arena + 整块复用空闲链 + bump 分配；SysTick 1µs 惰性启动时基 |
+| `plat_mcu.c` | 裸机（mps2-an385）：默认 512KB 静态 arena + 整块复用空闲链 + bump 分配；块头跨度和 payload 均 8 对齐；SysTick 1µs 惰性启动时基 |
 
 平台选源以 `CMAKE_SYSTEM_NAME=="Generic"` 分流（toolchain-cortex-m3.cmake 设 Generic → plat_mcu）。
+旧 `SDBUS_PLAT` 不再作为有效开关。公共配置入口是 `sdbus_cfg.h`；
+直接集成源码时可用 `SDBUS_CONFIG_HEADER` 覆盖默认值，CMake target 则传播同一份
+构建配置，拒绝应用侧不匹配的名称/域数/池大小设置。
+
+内部结构保持自然对齐，不使用 `packed`。MCU 块头去掉了多余填充字段，
+Cortex-M3 上为 8 字节；实例的 64 位计数集中在一起，减少字段间填充。
+版本缓冲的 `data[]` 起点仍须保持 8 对齐，供尾部的 64 位域元数据使用。
 
 ## 10. 按什么顺序读代码
 

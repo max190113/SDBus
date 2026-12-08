@@ -18,11 +18,11 @@ sdbus_t* sdbus_create(const sdbus_config_t* cfg)
     memset(bus, 0, sizeof *bus);
 
     bus->magic       = SDBUS_BUS_MAGIC;
-    atomic_init(&bus->state, SDBUS_S_BUILD);
-    atomic_init(&bus->n_retries, 0);
+    sdbus_a_init32(&bus->state, SDBUS_S_BUILD);
+    sdbus_a_init32(&bus->n_retries, 0);
     /* MCU 兼容：u64 计数初始化走 port 层 store（MCU 无 64bit 原子指令） */
     sdbus_a_store_rlx64(&bus->n_commits, 0);
-    atomic_init(&bus->n_busy, 0);
+    sdbus_a_init32(&bus->n_busy, 0);
     bus->ts_unit     = cfg->ts_unit;
     bus->pool_n_cfg  = cfg->pool_n ? cfg->pool_n : SDBUS_POOL_N;
 

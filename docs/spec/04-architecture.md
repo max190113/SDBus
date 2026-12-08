@@ -10,7 +10,8 @@ SDBus/
 ├── include/sdbus/
 │   ├── sdbus.h                  # 核心 API：建表、生命周期、读写与快照
 │   ├── sdbus_ext.h              # 扩展 API：订阅与运行诊断，包含核心头
-│   └── sdbus_cfg.h.in           # 编译期配置模板
+│   ├── sdbus_cfg.h              # 独立配置入口及默认值
+│   └── sdbus_cfg.h.in           # CMake 共享构建配置模板
 ├── src/
 │   ├── core/                    # 平台无关核心（只依赖 src/platform）
 │   │   ├── instance.c           #   create / destroy / 状态机
@@ -22,8 +23,8 @@ SDBus/
 │   └── platform/
 │       ├── sdbus_plat.h         #   port 契约：原子/屏障/拷贝/ts 源/分配钩子
 │       ├── plat_default.c       #   correct-but-slow 默认实现（weak 覆盖位）
-│       ├── plat_c11.c           #   C11 stdatomic（Linux x86-64 / ARM64）
-│       └── plat_mcu.c           #   单核降级：原子=普通变量+编译器屏障
+│       ├── sdbus_atomic.h        #   C11/GNU 原子窄接口；MCU u64 关中断保护
+│       └── plat_mcu.c           #   静态 arena 分配和 SysTick 时间源
 ├── tests/
 │   ├── unit/                    #   T7 T8 T9 T15 T18（无并发依赖）
 │   ├── concurrency/             #   T1~T6 T10 T16 T17（TSan/ASan/UBSan CI）
@@ -307,11 +308,12 @@ Core 保留运行期注册 ABI 的硬理由：**动态 schema 部署**（Linux �
 |---|---|
 | `=0`（默认） | 动态构建：register_* + freeze 现算布局/名字表 |
 | `=1`（MCU） | 静态 schema：`sdbus_freeze_static` 装入 gen_binding
-                预计算 const 布局表，freeze O(1)；布局算法/名字表
-                构建/构建期分配被 gc-sections 回收 |
+                预计算 const 布局表；省去动态注册和布局计算，
+                仍校验布局、构建名字表并分配缓冲池 |
 
-- 配置经 `include/sdbus/sdbus_cfg.h` 注入（构建系统 -D 或生成，nanopb
-  pb.h+opts 同款）；**不用 #ifdef 从 sdbus.h 挖函数**——动态 API 在
+- 配置经 `include/sdbus/sdbus_cfg.h` 注入（默认值 + 可选项目配置头）；
+  CMake 将共享配置传播给库与应用。实现使用数值 `#if`，不以 `#ifdef`
+  判断开关；**不用条件编译从 sdbus.h 挖函数**——动态 API 在
   静态模式返回 ENOTSUP，ABI 面与测试矩阵保持单一。
 - 一致性闭环（T19，gen_binding 落地时启用）：生成器产出的布局表
   必须逐字段等于 freeze 现算结果（golden test），生成器 bug 无处藏。

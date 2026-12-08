@@ -3,10 +3,17 @@
 ## 构建
 
 ```sh
-cmake -B build && cmake --build build      # C11, -Wall -Wextra -Wpedantic
+cmake -B build && cmake --build build      # C11, -Wall -Wextra -pedantic
 ```
 
-要求 CMake ≥ 3.16。配置头 `sdbus_cfg.h` 由 CMake 生成进 `build/generated/`。
+要求 CMake ≥ 3.16。源码中的 `include/sdbus/sdbus_cfg.h` 提供默认配置；
+CMake 将本次配置生成到 `build/generated/sdbus/sdbus_build_cfg.h`，
+经 `sdbus` target 传播给应用。应用不应私自覆盖影响 ABI 的宏。
+非 CMake 工程可在全部编译单元中统一指定 `SDBUS_CONFIG_HEADER`。
+
+`-DBUILD_TESTING=OFF` 只构建库，适用于产品工程。测试开启时，
+静态 schema 配置只运行静态路径测试，不运行依赖动态注册的用例。
+用 `-DSDBUS_CFG_STATIC_SCHEMA=0|1` 选择，禁止用“是否定义宏”表示开关。
 
 ## 跑测试
 
@@ -14,15 +21,32 @@ cmake -B build && cmake --build build      # C11, -Wall -Wextra -Wpedantic
 cd build && setarch $(uname -m) -R ctest --output-on-failure
 ```
 
-测试矩阵（6 项）：
+主要测试：
 
 | 用例 | 内容 | Sanitizer |
 |---|---|---|
 | p0 / p1 | 构建期契约 / 单线程数据面 | ASan + UBSan |
+| p1_gnu99 | 用 GNU99 重编整库并重跑 p1 | ASan + UBSan |
 | p2 | 并发协议（4 读者 + 1 写者等） | ASan + UBSan |
 | p2_tsan | 同 p2 源码，TSan 复验 | TSan（clang，见下） |
 | p3 | 观测接口（stats/validate/dump/点名） | ASan + UBSan（含 LSan） |
+| p4s | 静态 schema 的注册拒绝、装配、读写和观测 | 宿主 ASan + UBSan / MCU |
+| test_config | 无生成头接入、自定义配置与编译期冲突拒绝 | 编译检查 |
+| test_mcu_alloc | MCU 分配/复用 8 字节对齐、超大请求和 64 位访问 | QEMU |
 | example | 单进程裸用示例 | 无 |
+
+### Cortex-M3 / GNU99
+
+```sh
+cmake -S . -B build-cm3 -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-cortex-m3.cmake \
+    -DCMAKE_C_STANDARD=99
+cmake --build build-cm3 -j
+ctest --test-dir build-cm3 --output-on-failure
+```
+
+CI 交叉覆盖 C11/GNU99 与动态/静态 schema；不依赖 `SDBUS_PLAT`。
+自动回退可用新的构建目录、不指定 `CMAKE_C_STANDARD` 并向工具链 C flags
+追加 `-D__STDC_NO_ATOMICS__=1` 验证：配置输出应选择 GNU99。
 
 ## ⚠️ 本机必读：ASan/LSan × 高熵 ASLR 会挂死刷屏
 
@@ -71,9 +95,9 @@ scripts/run_tsan.sh . build
 #   sdbus_freeze           dyn=1 static=0   ← 被裁掉（compute_layout 内联其中）
 ```
 
-小 demo 下 static 版 text/data 反而略大（schema 表 + freeze_static 校验
-代码的体积）——真实收益在 MCU：schema 表落 flash、构建期零 malloc、
-freeze O(1)。解读已内置于脚本输出。
+脚本从源码独立生成 schema、编译并运行两个 demo；任何 API 失败或裁剪结果
+不符都会报错。静态表可放只读存储，省去动态注册和布局计算，但仍会校验点表、
+构建名字表与分配缓冲池，因此 `freeze_static` 不是零分配或 O(1)。
 
 ## 调试技巧（配合 ASan）
 

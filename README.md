@@ -50,9 +50,29 @@ Flavors:
 
 | Option | Meaning |
 |---|---|
-| `-DSDBUS_PLAT=c11\|mcu` | platform allocation layer (default `c11`) |
 | `-DSDBUS_CFG_STATIC_SCHEMA=1` | static-schema build: register-family APIs return `ENOTSUP`, layout comes from generated tables |
 | `-DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-aarch64.cmake` | AArch64 cross build, tests run under `qemu-aarch64-static` |
+| `-DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-cortex-m3.cmake` | Cortex-M3 port, tests run under `qemu-system-arm` |
+| `-DCMAKE_C_STANDARD=99` | explicitly select GNU99 for a bare-metal build |
+| `-DBUILD_TESTING=OFF` | library only: no tests, examples, BSP or schema generator |
+
+Bare-metal builds without an explicit C standard prefer C11 atomics and
+fall back to GNU99 if unavailable. GNU99 uses `__atomic` builtins (GCC
+4.7 or later), with the same memory ordering. Cortex-M still protects
+64-bit counters with interrupt masking, without a 64-bit atomic library.
+
+The [configuration header](include/sdbus/sdbus_cfg.h) works directly from
+source, without CMake. For a custom configuration, define
+`SDBUS_CONFIG_HEADER="project_sdbus_cfg.h"` for **every** library and
+application translation unit. Keep `SDBUS_CFG_STATIC_SCHEMA` numeric (`0` or `1`).
+
+CMake accepts `SDBUS_NAME_MAX`, `SDBUS_MAX_DOMAINS`, `SDBUS_POOL_N`,
+`SDBUS_MCU_CPU_HZ` and `SDBUS_MCU_ARENA` as cache options. Link against the
+`sdbus` target to inherit its configuration; conflicting name/domain/pool
+settings are compile errors. In particular, changing `SDBUS_MAX_DOMAINS`
+changes the public subscription layout, so rebuild both the library and
+the application. Non-CMake schema generation can use `--name-max` to match
+the configured name limit.
 
 > **Note (ASan on high-entropy ASLR kernels):** sanitizer targets can die
 > probabilistically with `DEADLYSIGNAL` when ASLR entropy is high. The
@@ -77,15 +97,16 @@ TSan is exercised by a standalone clang script (Ubuntu's gcc-9 lacks
 | `docs/testing.md` | build/test operations manual (in Chinese) |
 | `docs/dev-log.md` | development log: trade-offs / highlights / pitfalls (in Chinese) |
 
-## Test matrix (`ctest`, 10 tests)
+## Test matrix highlights
 
-`p0` skeleton · `p1` data plane · `p2`/`p2_tsan` concurrency + TSan ·
+`p0` skeleton · `p1`/`p1_gnu99` data plane · `p2`/`p2_tsan` concurrency + TSan ·
 `p3` metrics · `p4` static-schema golden · `p4s` whole-lib static build ·
 `example` · `rtdb_proto` / `rtdb_crash` cross-process + peer-crash
 behavioral contract.
 
-CI runs the full matrix on x86-64 (gcc, sanitizers) and AArch64
-(cross-gcc under `qemu-user`).
+CI covers x86-64 sanitizers, AArch64 (`qemu-user`), and Cortex-M3
+(`qemu-system-arm`, C11/GNU99, dynamic/static schema). MCU allocation
+tests cover 8-byte alignment, reuse and oversized requests.
 
 ## Scope & honest boundaries
 

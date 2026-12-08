@@ -9,14 +9,11 @@
  *   时基精度受 qemu 时钟模型约束，对 commit_ts 的 ms/µs 粒度足够。
  */
 #include "sdbus_plat.h"
+#include <sdbus/sdbus_cfg.h>
 #include <stdint.h>
 #include <stddef.h>
 
 /* ---------- SysTick µs 时基 ---------- */
-#ifndef SDBUS_MCU_CPU_HZ
-#define SDBUS_MCU_CPU_HZ 25000000u  /* mps2-an385 CPU 时钟 */
-#endif
-
 #define SYSTICK_CTRL (*(volatile uint32_t*)0xE000E010u)
 #define SYSTICK_LOAD (*(volatile uint32_t*)0xE000E014u)
 #define SYSTICK_VAL  (*(volatile uint32_t*)0xE000E018u)
@@ -28,12 +25,10 @@ static uint32_t g_tick_on;
 void sdbus_mcu_systick_isr(void) { g_tick_us++; }
 
 /* ---------- 静态 arena（spec 03 O5） ---------- */
-#define SDBUS_MCU_ARENA (512u * 1024u)
 static union { uint64_t pad; uint8_t bytes[SDBUS_MCU_ARENA]; } g_arena;
 
 typedef struct fb {          /* 空闲块头（与 payload 同在 8 对齐位） */
     uint32_t sz;             /* 本块总长（含头） */
-    uint32_t pad;
     struct fb* next;
 } fb_t;
 
@@ -44,37 +39,39 @@ static uint8_t*  g_bump;     /* 空闲链不足时向前 bump */
 #define ARENA_END   (ARENA_BEGIN + SDBUS_MCU_ARENA)
 
 static size_t up8(size_t n) { return (n + 7u) & ~(size_t)7u; }
+#define BLOCK_HEADER_SIZE up8(sizeof(fb_t))
 
 void* sdbus_plat_alloc(size_t n, size_t align)
 {
     /* MCU port 对齐上限 8（max_align_t 等价）；>8 对齐归还宿主/静态段 port */
-    if (align <= 8) align = 8;
-    else return NULL;
+    if (align > 8) return NULL;
+    if (n > ((SDBUS_MCU_ARENA - BLOCK_HEADER_SIZE) & ~(size_t)7u))
+        return NULL;
 
     /* 1) 空闲链整块复用（payload = 头后 8B；align>8 已拒绝 → 无中间偏移） */
     for (fb_t *prev = NULL, *b = g_free; b; prev = b, b = b->next) {
-        if (b->sz - sizeof(fb_t) >= n) {
+        if (b->sz - BLOCK_HEADER_SIZE >= n) {
             if (prev) prev->next = b->next; else g_free = b->next;
-            return (uint8_t*)b + sizeof(fb_t);
+            return (uint8_t*)b + BLOCK_HEADER_SIZE;
         }
     }
 
     /* 2) bump 开新块：[fb_t 头][payload]，前沿 8 对齐（≤7B 残渣不回收） */
     if (!g_bump) g_bump = ARENA_BEGIN;
     uint8_t* hdr = g_bump;
-    uint8_t* end = hdr + sizeof(fb_t) + up8(n);
-    if (end > ARENA_END) return NULL;
+    size_t total = BLOCK_HEADER_SIZE + up8(n);
+    if (total > (size_t)(ARENA_END - hdr)) return NULL;
     fb_t* b = (fb_t*)hdr;
-    b->sz = (uint32_t)(sizeof(fb_t) + up8(n));
+    b->sz = (uint32_t)total;
     b->next = NULL;
-    g_bump = end;
-    return hdr + sizeof(fb_t);
+    g_bump = hdr + total;
+    return hdr + BLOCK_HEADER_SIZE;
 }
 
 void sdbus_plat_free(void* p)
 {
     if (!p) return;
-    fb_t* b = (fb_t*)((uint8_t*)p - sizeof(fb_t));
+    fb_t* b = (fb_t*)((uint8_t*)p - BLOCK_HEADER_SIZE);
     b->next = g_free;
     g_free = b;
 }

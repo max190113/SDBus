@@ -38,21 +38,48 @@ jobs:
             exit "$st"
           fi
 
-      # MCU 平台形态（宿主等价验证：plat_mcu 源被选入编译）
-      - name: MCU flavor (host-equivalent)
+      - name: Static/dynamic size and behavior check
+        run: scripts/size_check.sh
+
+  cortex-m3:
+    name: Cortex-M3 C${{ matrix.standard }} schema=${{ matrix.schema }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        standard: [11, 99]
+        schema: [0, 1]
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install toolchain
         run: |
-          set -o pipefail
-          cmake -S . -B build-mcu -DSDBUS_PLAT=mcu > /dev/null
-          cmake --build build-mcu -j"$(nproc)" > /dev/null
-          cd build-mcu
-          setarch "$(uname -m)" -R ctest --output-on-failure 2>&1 | tee mcu.log || true
-          st=${PIPESTATUS[0]}
-          echo "mcu ctest exit=$st" >> "$GITHUB_STEP_SUMMARY"
-          tail -150 mcu.log >> "$GITHUB_STEP_SUMMARY"
-          if [ "$st" -ne 0 ]; then
-            grep -aE "Failed|FAILED|error|Assertion|abort|Segmen|signal|ASAN|No tests" mcu.log | head -9 | while IFS= read -r l; do echo "::error::${l:0:150}"; done || true
-            exit "$st"
-          fi
+          sudo apt-get update -o Acquire::Retries=5
+          sudo apt-get install -y -o Acquire::Retries=5 \
+            gcc-arm-none-eabi libnewlib-arm-none-eabi qemu-system-arm
+
+      - name: Configure
+        run: >
+          cmake -S . -B build-cm3
+          -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-cortex-m3.cmake
+          -DCMAKE_C_STANDARD=${{ matrix.standard }}
+          -DSDBUS_CFG_STATIC_SCHEMA=${{ matrix.schema }}
+
+      - name: Build
+        run: cmake --build build-cm3 -j"$(nproc)"
+
+      - name: Test (QEMU system emulation)
+        run: ctest --test-dir build-cm3 --output-on-failure
+
+      - name: Library-only configuration
+        run: |
+          cmake -S . -B build-cm3-lib \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-cortex-m3.cmake \
+            -DCMAKE_C_STANDARD=${{ matrix.standard }} \
+            -DSDBUS_CFG_STATIC_SCHEMA=${{ matrix.schema }} \
+            -DBUILD_TESTING=OFF
+          cmake --build build-cm3-lib -j"$(nproc)"
+          test ! -f build-cm3-lib/libsdbus_bsp.a
 
   arm-qemu:
     # AArch64 交叉 + qemu-user 复刻本地 build-arm 流程（dev-log「ARM64 交叉」节）
@@ -75,7 +102,6 @@ jobs:
         run: >
           cmake -S . -B build-arm
           -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-aarch64.cmake
-          -DSDBUS_PLAT=mcu
 
       - name: Build
         run: cmake --build build-arm -j"$(nproc)"
