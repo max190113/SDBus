@@ -8,9 +8,12 @@
  *   T-sub3 交付值与 seq 严格对应（value == BASE + seq：交付的确实是
  *          该 seq 的完整版本，无撕裂、无跨版本混合）
  *   T-sub4 每个游标交付 seq 严格递增（游标推进不回退）
+ *   T-sub5 末态精确追平：写者停后在读者线程内排空订阅，join 后
+ *          断言 last_seq == 终版 seq（确定性，不依赖调度时序）
  *
  * 组织与 test_p2 相同：一份源码两 target —— TSan（并发序）+
- * ASan+UBSan（内存/骨架）。tick 计数驱动、无 sleep 依赖，CI 稳定。 */
+ * ASan+UBSan（内存/骨架）。无 sleep。进行时正确性（撕裂/回退）为零
+ * 容忍硬失败；“读者中间进度”这类调度相关量不作断言，只作观测。 */
 #include <sdbus/sdbus_ext.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -121,6 +124,19 @@ static void* view_thr(void* p)
         }
         sched_yield();
     }
+    /* T-sub5 末态排空：退出主循环仅因 g_done（写者已停、无新版本），
+     * poll 至 !delivered 即追平；订阅一次 poll 跳最新版，通常一两轮
+     * 即收敛，64 为防御上限（真未追平由终局精确断言兜底）。 */
+    for (int guard = 0; guard < 64 && atomic_load(&g_fail) == 0; guard++) {
+        sdbus_poll_meta_t pm;
+        if (sdbus_poll_view(rd->bus, &sub, view_cb, rd, &pm) != SDBUS_OK
+            || (pm.delivered && pm.version.seq <= rd->last_seq)) {
+            atomic_fetch_add(&g_fail, 1);
+            return NULL;
+        }
+        if (!pm.delivered) break;
+        rd->last_seq = pm.version.seq;
+    }
     return NULL;
 }
 
@@ -157,6 +173,24 @@ static void* copy_thr(void* p)
             rd->last_seq = pm.version.seq;
         }
         sched_yield();
+    }
+    /* T-sub5 末态排空：同 view_thr，poll 至 !delivered 即追平 */
+    for (int guard = 0; guard < 64 && atomic_load(&g_fail) == 0; guard++) {
+        uint16_t v[NCAN]; uint32_t ts[NCAN]; uint8_t q[NCAN];
+        sdbus_poll_ent_t ent = {
+            .dom = rd->dom,
+            .req = { .value_buf = v, .value_cap = sizeof v,
+                     .ts_buf = ts, .quality_buf = q },
+        };
+        sdbus_poll_meta_t pm;
+        if (sdbus_poll_copy(rd->bus, &sub, &ent, 1, &pm) != SDBUS_OK
+            || (pm.delivered && pm.version.seq <= rd->last_seq)) {
+            atomic_fetch_add(&g_fail, 1);
+            return NULL;
+        }
+        if (!pm.delivered) break;
+        verify(pm.version.seq, v, "copy-drain", rd->idx, __LINE__);
+        rd->last_seq = pm.version.seq;
     }
     return NULL;
 }
@@ -213,10 +247,12 @@ int main(void)
     atomic_store(&g_done, 1);
     for (int i = 0; i < NREAD; i++) pthread_join(th[i], NULL);
 
-    /* 终局：所有游标都追到过 1/2 水位（阈值放宽防调度慢误报） */
+    /* 终局（T-sub5）：join 后无任何并发，游标必须精确追平终版 seq ——
+     * 替代旧“≥1/2 水位”水位断言（该断言与调度相关，慢机/CI 争抢下
+     * 读者可能一拍未中即被饿死，属伪失败）。 */
     for (int i = 0; i < NREAD; i++)
-        CHECK(rd[i].last_seq >= NTICK / 2, "cursor reached 1/2 watermark");
-    CHECK(busy < NTICK, "E_BUSY rate sane");
+        CHECK(rd[i].last_seq == ok, "cursor caught up to final seq");
+    /* busy 是调度相关观测：只打印样本，不作断言 */
 
     sdbus_destroy(b);
     if (atomic_load(&g_fail) == 0)

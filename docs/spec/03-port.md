@@ -56,16 +56,28 @@ SDB_WEAK sdb_rcu_ctx_t* sdb_plat_rcu_register(void);               /* O2 默认=
 | Linux x86-64 | C11 stdatomic，O1 降级 acquire/release | O2 关、O3 自适应、O5 开、O7 关 |
 | Linux ARM64 | C11（映射 ldar/stlr） | 同上 |
 | RTOS（Zephyr/FreeRTOS） | k_cycle_get / hw timer | 全关 |
-| 裸机单核 MCU | `SDBUS_PORT_SINGLE_CORE`：原子=普通变量 + 编译器屏障 | 全关 |
+| 裸机单核 MCU（`SDBUS_MCU_BARE`，ports/mps2-an385） | C11/GNU99 `__atomic`；64 位原子以 PRIMASK 关中断模拟 | 全关 |
 
-## 5. 单核开关的风险控制
+单核说明：单核 Linux/RTOS 上默认 port（C11 原子）即正确且代价极小
+（单核无缓存一致性问题，原子只退化到编译器屏障级别的开销），
+**不需要**单核专用开关。
 
-O1 的单核形态是收益最大的优化（原子全部消失），但**多核下误用 = 数据损坏**，
-无法仅靠编译期保证。约定：
+## 5. 分配对齐契约（原《单核开关的风险控制》）
 
-- `sdbus_config_t.single_core` 由**使用方显式声明**（不自动探测）；
-- 声明后 sdbus_validate() 打印显著警告一条 + 文档红字；
-- Linux CI 提供多核构建组合专门回归，防「图省事全平台开单核」。
+> 修订注：本节原有内容描述的 `SDBUS_PORT_SINGLE_CORE` 开关与
+> `sdbus_config_t.single_core` 字段**从未实现**，属设计草稿漂移
+> （api-review P2），已删除。单核形态论证见上表说明。
+
+实际落地的移植期风险是**分配对齐**：sdbus_t（含 64 位原子
+n_commits）与快照池 buffer（头部 seq + 尾部 uint64_t 元数据）
+都要求 `SDBUS_ALIGN_U64`（8 字节）对齐——ARMv7 的 ldrexd/strexd
+对非对齐地址直接 UNDEFINED。契约与防护：
+
+- 分配方按 `SDBUS_ALIGN_U64` 显式请求对齐（详见 sdbus_internal.h）；
+- 分配后 fail-fast 自检（启动即报 `E_INVAL`，拒绝静默带病运行）；
+- ports/mps2-an385 的静态 arena 天然 8 对齐自证；
+- 头文件 static assert 另锁结构内相对偏移（双保险，见
+  `sdbuf_data_alignment_check` / `sdbus_n_commits_align_check`）。
 
 ## 6. 实施排期
 
