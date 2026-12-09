@@ -29,8 +29,13 @@ jobs:
         working-directory: build
         run: |
           set -o pipefail
-          setarch "$(uname -m)" -R ctest --output-on-failure 2>&1 | tee host.log || true
+          # 注意：不能写 "... | tee || true" 后再取 PIPESTATUS —— || true 执行后
+          # PIPESTATUS 已被 true 覆盖为 0，失败会被记成绿（曾导致假绿）。
+          # set +e 暂停 -e（否则失败中止脚本，诊断行到不了），手动采集后恢复。
+          set +e
+          setarch "$(uname -m)" -R ctest --output-on-failure 2>&1 | tee host.log
           st=${PIPESTATUS[0]}
+          set -e
           echo "ctest exit=$st" >> "$GITHUB_STEP_SUMMARY"
           tail -150 host.log >> "$GITHUB_STEP_SUMMARY"
           if [ "$st" -ne 0 ]; then
@@ -130,8 +135,11 @@ jobs:
           ASAN_OPTIONS: detect_leaks=0
         run: |
           set -o pipefail
-          ctest --output-on-failure 2>&1 | tee test.log || true
+          # 同 host job：|| true 会覆盖 PIPESTATUS 造成假绿，用 set +e/-e 包住
+          set +e
+          ctest --output-on-failure 2>&1 | tee test.log
           st=${PIPESTATUS[0]}
+          set -e
           echo "arm ctest exit=$st" >> "$GITHUB_STEP_SUMMARY"
           tail -150 test.log >> "$GITHUB_STEP_SUMMARY"
           if [ "$st" -ne 0 ]; then
