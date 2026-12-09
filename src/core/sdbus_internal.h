@@ -12,6 +12,7 @@
 
 /* ---- 状态机（spec 04 §4.1） ---- */
 typedef enum { SDBUS_S_BUILD = 0, SDBUS_S_RUN, SDBUS_S_DEAD } sdbus_state_t;
+#define SDBUS_STATE_ANY UINT32_MAX
 
 /* ---- 域内布局（freeze 期产出，spec 02 §3.1；即 gen_binding 的
  *      sdbus_layout_t 元素形状 — §13-3 约定：布局中间结果按此形状组织） */
@@ -193,7 +194,7 @@ typedef char sdbus_n_commits_align_check[offsetof(struct sdbus_s, n_commits) % 8
 uint64_t sdbus_fnv1a64(const char* s, size_t len);
 size_t   sdbus_type_size(sdbus_type_t t);
 sdbus_status_t sdbus_domain_check(sdbus_t* bus, sdbus_domain_t dom,
-                                  uint32_t need_state /* 0=任意 */);
+                                  uint32_t need_state);
 sdbus_status_t sdbus_nametab_build(sdbus_t* bus);
 sdbus_status_t sdbus_pool_init(sdbus_t* bus);   /* datalink.c：首次 freeze */
 void           sdbus_pool_fini(sdbus_t* bus);

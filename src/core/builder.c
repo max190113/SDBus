@@ -36,7 +36,8 @@ sdbus_status_t sdbus_domain_check(sdbus_t* bus, sdbus_domain_t dom,
                                  uint32_t need_state)
 {
     if (!bus || bus->magic != SDBUS_BUS_MAGIC) return SDBUS_E_INVAL;
-    if (need_state && sdbus_a_load_acq32(&bus->state) != (uint32_t)need_state)
+    if (need_state != SDBUS_STATE_ANY &&
+        sdbus_a_load_acq32(&bus->state) != need_state)
         return (need_state == SDBUS_S_RUN) ? SDBUS_E_NOTRUN
                                            : SDBUS_E_NOTBUILD;
     if (!dom || dom < bus->domains ||

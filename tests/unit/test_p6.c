@@ -504,12 +504,16 @@ int main(void)
         sdbus_point_desc_t xpt[1] = { { "x0", SDBUS_T_U32 } };
         sdbus_domain_t xd0 = reg_dom(xb, "x0", xpt, 1);
         CHECK(sdbus_freeze(xb) == SDBUS_OK, "J5 freeze 1");
+        CHECK(sdbus_register_points(xb, xd0, xpt, 1) == SDBUS_E_NOTBUILD,
+              "J5 cannot register points in RUN");
         sdbus_wr_ent_t xw = ent(0, SDBUS_T_U32, 0x1234);
         CHECK(sdbus_write_frame(xb, xd0, &xw, 1) == SDBUS_OK &&
               sdbus_commit(xb) == SDBUS_OK, "J5 commit");
         sdbus_snapshot_t* snap = sdbus_snapshot_ref(xb);
         CHECK(snap != NULL, "J5 snap");
         CHECK(sdbus_deactivate(xb) == SDBUS_OK, "J5 deactivate");
+        CHECK(sdbus_register_points(xb, xd0, xpt, 1) == SDBUS_E_NOTBUILD,
+              "J5 cannot register points in DEAD");
         CHECK(sdbus_register_domain(xb,
                   &(sdbus_domain_desc_t){ .name = "x1" }) == NULL,
               "J5 cannot register after deactivate");

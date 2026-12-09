@@ -6,13 +6,14 @@
 
 const char* sdbus_domain_name(sdbus_t* bus, sdbus_domain_t dom)
 {
-    return (sdbus_domain_check(bus, dom, 0) == SDBUS_OK) ? dom->name : NULL;
+    return (sdbus_domain_check(bus, dom, SDBUS_STATE_ANY) == SDBUS_OK)
+               ? dom->name : NULL;
 }
 
 sdbus_status_t sdbus_domain_id(sdbus_t* bus, sdbus_domain_t dom,
                                uint32_t* out)
 {
-    sdbus_status_t rc = sdbus_domain_check(bus, dom, 0);
+    sdbus_status_t rc = sdbus_domain_check(bus, dom, SDBUS_STATE_ANY);
     if (rc) return rc;
     if (!out) return SDBUS_E_INVAL;
     *out = dom->id;
@@ -21,7 +22,8 @@ sdbus_status_t sdbus_domain_id(sdbus_t* bus, sdbus_domain_t dom,
 
 uint32_t sdbus_domain_points(sdbus_t* bus, sdbus_domain_t dom)
 {
-    return (sdbus_domain_check(bus, dom, 0) == SDBUS_OK) ? dom->n_points : 0;
+    return (sdbus_domain_check(bus, dom, SDBUS_STATE_ANY) == SDBUS_OK)
+               ? dom->n_points : 0;
 }
 
 uint32_t sdbus_domain_count(sdbus_t* bus)
@@ -41,7 +43,7 @@ sdbus_domain_t sdbus_domain_at(sdbus_t* bus, uint32_t i)
 sdbus_status_t sdbus_point_info(sdbus_t* bus, sdbus_domain_t dom,
                                 uint32_t index, sdbus_point_info_t* out)
 {
-    sdbus_status_t rc = sdbus_domain_check(bus, dom, 0);
+    sdbus_status_t rc = sdbus_domain_check(bus, dom, SDBUS_STATE_ANY);
     if (rc) return rc;
     if (!out) return SDBUS_E_INVAL;
     if (index >= dom->n_points) return SDBUS_E_RANGE;
@@ -60,13 +62,13 @@ sdbus_status_t sdbus_point_info(sdbus_t* bus, sdbus_domain_t dom,
 
 size_t sdbus_domain_value_size(sdbus_t* bus, sdbus_domain_t dom)
 {
-    return (sdbus_domain_check(bus, dom, 0) == SDBUS_OK)
+    return (sdbus_domain_check(bus, dom, SDBUS_STATE_ANY) == SDBUS_OK)
                ? dom->region.value_size : 0;
 }
 
 size_t sdbus_domain_meta_size(sdbus_t* bus, sdbus_domain_t dom)
 {
-    if (sdbus_domain_check(bus, dom, 0) != SDBUS_OK) return 0;
+    if (sdbus_domain_check(bus, dom, SDBUS_STATE_ANY) != SDBUS_OK) return 0;
     return (size_t)dom->n_points * sizeof(uint32_t)   /* ts[] */
          + (size_t)dom->n_points * sizeof(uint8_t);   /* quality[] */
 }

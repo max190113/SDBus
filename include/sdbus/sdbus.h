@@ -144,6 +144,7 @@ sdbus_domain_t sdbus_register_domain(sdbus_t* bus,
  * @param  pts 点描述数组；name/type 拷入，所有权不转移。
  * @param  n   数组长度（n>0 时 pts 必须非 NULL）。
  * @retval SDBUS_OK      成功
+ * @retval SDBUS_E_NOTBUILD 当前不在 BUILD 态
  * @retval SDBUS_E_INVAL 参数非法/分配失败（含点名/类型非法）
  */
 sdbus_status_t sdbus_register_points(sdbus_t* bus, sdbus_domain_t dom,

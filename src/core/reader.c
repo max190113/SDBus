@@ -117,7 +117,7 @@ sdbus_status_t sdbus_snapshot_read(const sdbus_snapshot_t* snap,
     /* magic 校验自身即防野指针值/已 unref 的 snap（T8 同型） */
     if (!snap || snap->magic != SDBUS_SNAP_MAGIC) return SDBUS_E_INVAL;
     /* 布局在 deactivate 后保持不变；snapshot 在 unref 前仍可读。 */
-    sdbus_status_t rc = sdbus_domain_check(snap->bus, dom, 0);
+    sdbus_status_t rc = sdbus_domain_check(snap->bus, dom, SDBUS_STATE_ANY);
     if (rc) return rc;
     if (dom->id >= snap->bus->n_domains) return SDBUS_E_INVAL;
     if (!req || !req->value_buf ||
