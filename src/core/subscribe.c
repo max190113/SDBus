@@ -49,7 +49,7 @@ sdbus_status_t sdbus_sub_init(sdbus_t* bus, sdbus_sub_t* sub,
     sub->mode      = (uint8_t)mode;
     sub->every_n   = every_n;
     sub->owner_bus = bus;
-    sub->owner_gen = bus->pub_gen;
+    sub->owner_gen = sdbus_a_load_rlx32(&bus->pub_gen);  /* 共享原子 */
     sub->magic     = SDBUS_SUB_MAGIC;
     return SDBUS_OK;
 }
@@ -60,8 +60,9 @@ static sdbus_status_t poll_entry(sdbus_t* bus, const sdbus_sub_t* sub)
     if (!bus || bus->magic != SDBUS_BUS_MAGIC) return SDBUS_E_INVAL;
     if (sdbus_a_load_acq32(&bus->state) != SDBUS_S_RUN) return SDBUS_E_NOTRUN;
     if (!sub || sub->magic != SDBUS_SUB_MAGIC) return SDBUS_E_INVAL;
-    /* 跨生命周期旧订阅：游标不跨代使用，fail-fast */
-    if (sub->owner_bus != (void*)bus || sub->owner_gen != bus->pub_gen)
+    /* 跨生命周期旧订阅：游标不跨代使用，fail-fast（pub_gen 共享原子） */
+    if (sub->owner_bus != (void*)bus ||
+        sub->owner_gen != sdbus_a_load_rlx32(&bus->pub_gen))
         return SDBUS_E_INVAL;
     return SDBUS_OK;
 }

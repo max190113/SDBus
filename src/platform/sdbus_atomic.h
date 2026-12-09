@@ -75,6 +75,21 @@ static inline void sdbus_a_store_rel_ptr(sdbus_a_ptr* a, void* v)
 static inline void sdbus_a_store_rlx_ptr(sdbus_a_ptr* a, void* v)
 { SDBUS_ATOMIC_STORE(a, v, SDBUS_ATOMIC_RLX); }
 
+/* 全序栅栏（单向即有效，内核 smp_mb 同型用法）：专用于"计数器 +
+ * 状态字"Dekker 配对的写者侧 —— rel store(state) 与 fence 之间建立
+ * 全序后，后续 drain 的 refcnt/q_refs 读不会再命中读者 inc 尚在
+ * 对方写缓冲中的 SB（store-buffering）窗口。仅冷路径（deactivate/
+ * destroy）使用，读者热路径零开销（api-review 追加审计） */
+static inline void sdbus_a_fence_sc(void)
+{
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && \
+    !defined(__STDC_NO_ATOMICS__)
+    atomic_thread_fence(memory_order_seq_cst);
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
 /* 观测计数（get_stats "任意线程"契约）：写者单线程累计 + 任意
  * 读线程，无同步语义 → 全 relaxed（§7.1）
  *

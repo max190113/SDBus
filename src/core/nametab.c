@@ -56,17 +56,42 @@ sdbus_status_t sdbus_nametab_build(sdbus_t* bus)
 sdbus_domain_t sdbus_lookup_domain(sdbus_t* bus, const char* name)
 {
     if (!bus || bus->magic != SDBUS_BUS_MAGIC) return NULL;
-    if (sdbus_a_load_acq32(&bus->state) == SDBUS_S_DEAD) return NULL;
+    /* 快速拒绝（非权威判定，见下）：BUILD 态（首建未 freeze /
+     * re-freeze 重建窗口）无名字服务 */
+    if (sdbus_a_load_acq32(&bus->state) != SDBUS_S_RUN) return NULL;
     if (!name || !name[0] || strlen(name) >= SDBUS_NAME_MAX) return NULL;
-    sdbus_nametab_t* nt = &bus->names;
-    if (!nt->slots) return NULL;
 
-    uint32_t h = hash_name(nt, name);
-    for (uint32_t probe = 0; probe < nt->cap; probe++) {
-        sdbus_slot_t* s = &nt->slots[(h + probe) & nt->mask];
-        if (s->dom_id == SDBUS_NAMETAB_EMPTY) return NULL;   /* miss */
-        if (strcmp(bus->domains[s->dom_id].name, name) == 0)
-            return &bus->domains[s->dom_id];
+    /* §7a 同型 Dekker 配对（lookup 为"任意线程（freeze 后）"契约，
+     * spec 02 §4）：在飞 lookup 与 re-freeze 的 nametab 重建
+     * （free + realloc slots）竞争 = use-after-free。与数据面 pin
+     * 协议同一纪律：
+     *   读者：q_refs++ (rlx) → 复核 state (acq)
+     *   重置：state→BUILD (rel) → drain q_refs (acq) → 重建表
+     * 读者看到 RUN，其 q_refs++ 必先于 freeze 的 drain 读 →
+     * freeze 等它退出后才 free slots；否则读者看到 BUILD 自行
+     * 退出返回 NULL。
+     * 进入保护圈之后才允许触碰 nt 的任何共享字段（slots/cap/mask
+     * —— TSan 实测：圈外的 nt->slots 普通读仍撞 rebuild 的 free，
+     * 这正是第一版改法被抓住的缺陷） */
+    sdbus_a_fetch_add_rlx32(&bus->q_refs, 1);
+    if (sdbus_a_load_acq32(&bus->state) != SDBUS_S_RUN) {
+        sdbus_a_fetch_sub_rel32(&bus->q_refs, 1);
+        return NULL;
     }
-    return NULL;
+
+    sdbus_nametab_t* nt = &bus->names;
+    sdbus_domain_t hit = NULL;
+    if (nt->slots) {
+        uint32_t h = hash_name(nt, name);
+        for (uint32_t probe = 0; probe < nt->cap; probe++) {
+            sdbus_slot_t* s = &nt->slots[(h + probe) & nt->mask];
+            if (s->dom_id == SDBUS_NAMETAB_EMPTY) break;   /* miss */
+            if (strcmp(bus->domains[s->dom_id].name, name) == 0) {
+                hit = &bus->domains[s->dom_id];
+                break;
+            }
+        }
+    }
+    sdbus_a_fetch_sub_rel32(&bus->q_refs, 1);
+    return hit;
 }

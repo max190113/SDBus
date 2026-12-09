@@ -163,6 +163,21 @@ static sdbus_status_t compute_layout(sdbus_t* bus)
     return SDBUS_OK;
 }
 
+/* 控制面在飞查询归零：lookup 等“任意线程”契约 API 与 freeze 的
+ * nametab 重建互斥（§7a 控制面版；超时 E_BUSY 同 pool drain 语义：
+ * 调用方违契约长持时重试，而非静默破坏） */
+static sdbus_status_t q_drain(sdbus_t* bus)
+{
+    const uint64_t deadline_ms = 10;
+    uint64_t t0 = sdbus_plat_now_us() / 1000u;
+
+    for (;;) {
+        if (!sdbus_a_load_acq32(&bus->q_refs)) return SDBUS_OK;
+        if (sdbus_plat_now_us() / 1000u - t0 > deadline_ms)
+            return SDBUS_E_BUSY;
+    }
+}
+
 sdbus_status_t sdbus_freeze(sdbus_t* bus)
 {
     if (!bus || bus->magic != SDBUS_BUS_MAGIC) return SDBUS_E_INVAL;
@@ -174,6 +189,9 @@ sdbus_status_t sdbus_freeze(sdbus_t* bus)
     sdbus_status_t rc;
     if ((rc = compute_layout(bus))) return rc;
 
+    /* 在飞 lookup 退出后才可重建名字表（q_refs Dekker 配对，
+     * 见 nametab.c）——否则 free slots 与并发 probe 竞争 = UAF */
+    if ((rc = q_drain(bus))) return rc;
     if ((rc = sdbus_nametab_build(bus))) return rc;
 
     /* 池：§7a 不释放，复用（重置等全部 pin 归零；布局变化才重建；
@@ -183,8 +201,10 @@ sdbus_status_t sdbus_freeze(sdbus_t* bus)
     if (rc) return rc;
 
     /* 建池/布局完成。RUN 发布 release：与读者 acquire 读建可见性链 ——
-     * 看到 RUN 即能安全读 domains 布局与已发布 front（内含池发布） */
-    bus->pub_gen++;
+     * 看到 RUN 即能安全读 domains 布局与已发布 front（内含池发布）。
+     * pub_gen 为共享原子：poll 读者越过入口 state 检查后可能并发读
+     * （deactivate→freeze 窗口，见 sdbus_internal.h） */
+    sdbus_a_fetch_add_rlx32(&bus->pub_gen, 1);
     sdbus_a_store_rel32(&bus->state, SDBUS_S_RUN);
     return SDBUS_OK;
 }
@@ -253,14 +273,16 @@ sdbus_status_t sdbus_freeze_static(sdbus_t* bus, const sdbus_layout_t* lay)
     bus->static_layout = 1;
 
     /* 名字表照建（一次性小开销；极致裁剪归 MCU 阶段 gc-sections 话题）。
-     * 池与 RUN 发布与动态 freeze 完全同路——读路径一致才有 T19 可比性 */
+     * 池与 RUN 发布与动态 freeze 完全同路——读路径一致才有 T19 可比性。
+     * q_drain 同动态 freeze：在飞 lookup 退出后才重建 */
     sdbus_status_t rc;
+    if ((rc = q_drain(bus))) return rc;
     if ((rc = sdbus_nametab_build(bus))) return rc;
     if (bus->pool) rc = sdbus_pool_reset(bus);
     else           rc = sdbus_pool_init(bus);
     if (rc) return rc;
 
-    bus->pub_gen++;
+    sdbus_a_fetch_add_rlx32(&bus->pub_gen, 1);
     sdbus_a_store_rel32(&bus->state, SDBUS_S_RUN);
     return SDBUS_OK;
 }

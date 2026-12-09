@@ -121,7 +121,14 @@ struct sdbus_s {
 | write_frame / commit | **单线程或外部串行化** | 都操作 back，commit 发布 back，并发会撕裂快照 |
 | write_frame（不同域）×N 线程 | 允许 | 区段内存不相交（可选声明，v0 标注但压测覆盖） |
 | read / snapshot_ref / snapshot_read / unref | 任意线程、任意时刻（freeze 后） | pin 协议保护 |
-| lookup / observe 族 | 任意线程 | 全部只读数据 |
+| lookup / observe 族 | 任意线程（lookup 仅 RUN 态：re-freeze 重建窗口返回 NULL） | lookup 经 q_refs 配对（§7a 控制面版）；其余为 freeze 定稿只读数据 |
+
+§7a 补充（追加审计）：lookup 与 re-freeze 的 nametab 重建（free+realloc
+slots）之间需要与数据面同型的 Dekker 配对（读者 `q_refs++→复核 state` /
+重建方 `state→BUILD→drain q_refs`），否则"任意线程"契约下在飞 lookup
+撞 rebuild = use-after-free；deactivate 侧加单向 SC 栅栏封 TSO 硬件上
+"状态字滞留写缓冲 + drain 读到过期计数"的 SB（store-buffering）窗口
+——该窗口同样威胁数据面 pin 协议，栅栏统一封堵，冷路径零热路径开销。
 
 ## 5. 并发协议（本文核心）
 

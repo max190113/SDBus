@@ -60,6 +60,23 @@ liburcu / ck_epoch / folly hazptr / percpu-refcount 逐个盘过：
 （GNU 扩展，非 C11 可移植写法）。教训：**对齐风险看硬件，
 别名风险看优化器——两条独立轴线，别混为一谈**。
 
+### T9. 控制面并发补课：lookup 配对 + 单向 SC 栅栏封 SB 窗口
+追加审计发现两处"任意线程"契约漏洞：① `sdbus_lookup_domain`
+只挡 DEAD —— 读者在 RUN 合法调用期间，构建线程 deactivate→freeze
+的 `nametab_build` 会 free+realloc slots，在飞 probe = UAF；
+② `pub_gen` 是普通 u32，poll 读者越过入口 state 检查后与 freeze
+的 `pub_gen++` 正式竞争（后果被 pin 内复核兜底，但同 seq 先例应
+升格原子）。修复与数据面 §7a 同型：lookup 走 `q_refs++(rlx)→
+复核 state(acq)` 配对，freeze 侧 `state→BUILD→drain q_refs`；
+**第一版把 `nt->slots` 判空留在圈外被 TSan 当场抓住**——共享
+字段读取必须全部进保护圈。深挖再发现家族性隐患：这套"计数器+
+状态字"Dekker 配对在 TSO 硬件上有 store-buffering 窗口（store
+BUILD 滞留写缓冲期间 drain 读到过期 0），**既有 pin 协议同病**。
+解法是 deactivate/destroy 加单向 SC 栅栏（内核 smp_mb 同型用法，
+单向即有效），冷路径一次 mfence/dmb，读者热路径零开销。教训：
+**"任意线程"契约要逐 API 对着 freeze 生命周期找窗口；Dekker
+配对配 SB 窗口成对出现，栅栏要落在新旧协议全体公共的上游**。
+
 ---
 
 ## 二、亮点（设计精髓 & 真实发现）

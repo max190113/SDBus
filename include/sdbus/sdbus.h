@@ -197,6 +197,9 @@ sdbus_status_t sdbus_freeze_static(sdbus_t* bus, const sdbus_layout_t* lay);
  * @param  bus  总线句柄（RUN 态）。
  * @param  name 域名。
  * @return 域句柄；未命中返回 NULL（错误码通道不置位）。
+ * @note   任意线程；仅在 RUN 态可查：re-freeze 重建窗口
+ *         （deactivate 之后、freeze 完成）返回 NULL 而非旧表。
+ *         在飞查询由 freeze 侧等待退出后才重建名字表，无 UAF 窗口。
  */
 sdbus_domain_t sdbus_lookup_domain(sdbus_t* bus, const char* name);
 

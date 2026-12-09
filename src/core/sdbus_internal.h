@@ -147,8 +147,15 @@ struct sdbus_s {
                                            domains 布局/池/front 先行），
                                            API 入口 acquire 检查（§7a：BUILD
                                            态新读者挡在 pin 之前） */
-    uint32_t           pub_gen;         /* 每次成功 freeze 递增，废弃旧订阅 */
     uint32_t           pool_n_cfg;      /* create 期定死，跨 re-freeze 不变 */
+    sdbus_a_u32        pub_gen;         /* 每次成功 freeze 递增（BUILD 态写），
+                                           废弃旧订阅。poll/sub_init 读者在
+                                           RUN 态读，但越过入口 state 检查
+                                           后可能读到并发 freeze 的自增
+                                           （deactivate→freeze 窗口，正式
+                                           数据竞争，后果被 pin 内 state
+                                           复核兜底）→ 升格共享原子 rlx
+                                           （同 seq 的 TOCTOU 先例） */
     sdbus_ts_unit_t    ts_unit;
     uint8_t            static_layout;  /* 静态 schema 的域表不由实例释放 */
 
@@ -171,6 +178,11 @@ struct sdbus_s {
     sdbus_a_u64        n_commits;   /* 成功 commit 累计 */
     sdbus_a_u32        n_retries;   /* pin 双校验重试累计 */
     sdbus_a_u32        n_busy;      /* commit E_BUSY 累计 */
+    sdbus_a_u32        q_refs;      /* 控制面在飞查询计数（lookup 的
+                                       §7a 配对：加 rlx / 减 rel /
+                                       freeze 前 acquire drain ——
+                                       在飞 lookup 与 nametab 重建
+                                       互斥，封 rebuild 窗口 UAF） */
 
     /* —— 每域提交簿记（与 n_domains 同索引）—— */
     uint64_t           last_dirty[SDBUS_MAX_DOMAINS]; /* 最后写入的提交序号 */
