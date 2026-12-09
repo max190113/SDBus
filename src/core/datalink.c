@@ -36,8 +36,16 @@ sdbus_status_t sdbus_pool_init(sdbus_t* bus)
          * 尾部含按域版本序号与最后更新时间（版本化新鲜度）。
          * 半途 OOM → 立即回滚整池（§1.2）：失败保持零副作用
          * （pool=NULL），freeze 重试/deactivate/destroy 均安全 */
-        sdbuf_t* b = (sdbuf_t*)sdbus_plat_alloc(SDBUF_TOTAL(bus), 0);
+        sdbuf_t* b = (sdbuf_t*)sdbus_plat_alloc(SDBUF_TOTAL(bus),
+                                                 SDBUS_ALIGN_U64);
         if (!b) { sdbus_pool_fini(bus); return SDBUS_E_INVAL; }
+        /* 移植期自检：port 分配器违反对齐契约时在启动点 fail-fast
+         *（api-review P1-2），而不是 ARMv7 ldrexd 路径上偶发 SIGBUS */
+        if ((uintptr_t)b % SDBUS_ALIGN_U64) {
+            sdbus_plat_free(b);
+            sdbus_pool_fini(bus);
+            return SDBUS_E_INVAL;
+        }
         /* F1 初始化约定：全池清零 + valid_thru=0 + last_dirty 全 0
          * 三者一致 → 从未写过的域发布全零（合法快照），绝不发布残渣 */
         memset(b, 0, SDBUF_TOTAL(bus));
@@ -276,6 +284,16 @@ sdbus_status_t sdbus_replace_packed(sdbus_t* bus, sdbus_domain_t dom,
     return SDBUS_OK;
 }
 
+/* ---- 公共时间源：与 commit_ts/last_update_ts 同源同粒度（ts_unit）。
+ * 0555bf9 重构时误删函数体、仅存头文件声明（静态库零引用不报错、
+ * CI 全绿，消费者链接期才炸 —— api-review P1-1）。现为防复发，
+ * sdbus_commit 亦复用本函数：每次提交都是它的链接与运行覆盖。 ---- */
+uint64_t sdbus_now(const sdbus_t* bus)
+{
+    uint64_t now = sdbus_plat_now_us();
+    return (bus && bus->ts_unit == SDBUS_TS_MS) ? now / 1000u : now;
+}
+
 /* ---- commit ---- */
 sdbus_status_t sdbus_commit(sdbus_t* bus)
 {
@@ -313,24 +331,22 @@ sdbus_status_t sdbus_commit(sdbus_t* bus)
     if (!cand) { sdbus_a_fetch_add_rlx32(&bus->n_busy, 1);   /* 任意线程观测 */
                  return SDBUS_E_BUSY; }
 
-    /* 2. 定稿头 + 版本化域新鲜度（旧快照识别旧域） */
+    /* 2. 定稿头 + 版本化域新鲜度（旧快照识别旧域）：dseq 全量重写，
+     * last_update_ts 先从上一版携带（未写域保持旧时间戳）、本拍
+     * 脏域改成本次提交时刻。经 memcpy 助手读写（严格别名，见
+     * sdbus_internal.h） */
     sdbuf_t* pub = back;
     uint64_t s = ++bus->seq_gen;
     sdbus_a_store_rlx64(&pub->seq, s);   /* 共享原子（get_stats 诊断读），rlx */
     pub->valid_thru = s;
-    uint64_t now = sdbus_plat_now_us();
-    pub->commit_ts  = (bus->ts_unit == SDBUS_TS_MS) ? now / 1000u : now;
+    pub->commit_ts  = sdbus_now(bus);    /* 同源同粒度，时间源唯一化 */
     {
-        uint64_t* ds = SDBUF_DSEQ(pub, bus->data_size);
-        uint64_t* last_update_ts =
-            SDBUF_LAST_UPDATE_TS(pub, bus->data_size, bus->n_domains);
-        const uint64_t* front_update_ts =
-            SDBUF_LAST_UPDATE_TS(f, bus->data_size, bus->n_domains);
-        memcpy(last_update_ts, front_update_ts,
-               sizeof *last_update_ts * bus->n_domains);
         for (size_t i = 0; i < bus->n_domains; i++) {
-            ds[i] = bus->last_dirty[i];
-            if (bus->dirty[i]) last_update_ts[i] = pub->commit_ts;
+            sdbuf_dseq_set(pub, bus->data_size, i, bus->last_dirty[i]);
+            sdbuf_ts_set(pub, bus->data_size, bus->n_domains, i,
+                         bus->dirty[i] ? pub->commit_ts
+                             : sdbuf_ts_get(f, bus->data_size,
+                                            bus->n_domains, i));
         }
     }
 

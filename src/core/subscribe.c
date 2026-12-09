@@ -69,9 +69,9 @@ static sdbus_status_t poll_entry(sdbus_t* bus, const sdbus_sub_t* sub)
 static int has_changes(const sdbus_t* bus, const sdbus_sub_t* sub,
                        const sdbuf_t* b)
 {
-    const uint64_t* ds = SDBUF_DSEQ(b, bus->data_size);
     for (size_t i = 0; i < bus->n_domains; i++)
-        if (sub->interest[i] && ds[i] > sub->last_seq)
+        if (sub->interest[i] &&
+            sdbuf_dseq_get(b, bus->data_size, i) > sub->last_seq)
             return 1;
     return 0;
 }
@@ -131,9 +131,10 @@ sdbus_status_t sdbus_poll_copy(sdbus_t* bus, sdbus_sub_t* sub,
     sdbuf_t* b = sdbus_core_pin(bus, &retries);
     if (!b) return SDBUS_E_NOTRUN;          /* pin 期间被 deactivate（§7a） */
 
-    const uint64_t* ds = SDBUF_DSEQ(b, bus->data_size);
     for (size_t k = 0; k < n; k++)
-        ents[k].changed = (uint8_t)(ds[ents[k].dom->id] > sub->last_seq);
+        ents[k].changed = (uint8_t)
+            (sdbuf_dseq_get(b, bus->data_size, ents[k].dom->id)
+                > sub->last_seq);
 
     int due = judge_due(bus, sub, b, meta);
     if (!due) { sdbus_core_unpin(b); return SDBUS_OK; }   /* 游标不动 */
@@ -169,22 +170,23 @@ sdbus_status_t sdbus_poll_view(sdbus_t* bus, sdbus_sub_t* sub,
      * 本版本内更新与上次交付以来的更新）。
      * 回调内只应做纯内存操作（现场编码/复制）；回调返回后立即
      * 解 pin——借用不可越出本函数（spec 05 §3） */
-    const uint64_t* ds = SDBUF_DSEQ(b, bus->data_size);
+    const uint64_t seq_now = sdbus_a_load_rlx64(&b->seq);
     for (size_t i = 0; i < bus->n_domains; i++) {
         if (!sub->interest[i]) continue;
         sdbus_domain_t dom = &bus->domains[i];
+        uint64_t dseq = sdbuf_dseq_get(b, bus->data_size, i);
 
         sdbus_view_t vw;
         vw.dom        = dom;
-        vw.version.seq       = sdbus_a_load_rlx64(&b->seq);
+        vw.version.seq       = seq_now;
         vw.version.commit_ts = b->commit_ts;
         vw.value_buf  = b->data + dom->region.value_off;
         vw.ts         = (const uint32_t*)(b->data + dom->region.ts_off);
         vw.quality    = b->data + dom->region.quality_off;
         vw.n_points   = dom->n_points;
         vw.updated_this_seq =
-            (uint8_t)(vw.version.seq != 0 && ds[i] == vw.version.seq);
-        vw.changed = (uint8_t)(ds[i] > sub->last_seq);
+            (uint8_t)(vw.version.seq != 0 && dseq == vw.version.seq);
+        vw.changed = (uint8_t)(dseq > sub->last_seq);
 
         /* worst_quality = 本切片最差点质量。 */
         uint8_t worst = 0xFFu;

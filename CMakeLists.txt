@@ -148,6 +148,8 @@ if (NOT SDBUS_CFG_STATIC_SCHEMA AND NOT CMAKE_SYSTEM_NAME STREQUAL "Generic")
     sdbus_add_test(test_stats_race tests/concurrency/test_stats_race.c 0 "${SDBUS_TEST_SAN}")
     sdbus_add_test(p3 tests/unit/test_p3.c 0 "${SDBUS_TEST_SAN}")
     sdbus_add_test(test_p6 tests/unit/test_p6.c 0 "${SDBUS_TEST_SAN}")
+    # 全公共入口真实调用的链接防裁剪（sdbus_now 误删复发护栏，api-review P1-1）
+    sdbus_add_test(test_api_link tests/unit/test_api_link.c 0 "${SDBUS_TEST_SAN}")
 
     # The allocation-failure test supplies its own platform hooks.
     set(CORE_ONLY_SRC ${SDBUS_SRC})

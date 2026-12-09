@@ -13,8 +13,14 @@ sdbus_t* sdbus_create(const sdbus_config_t* cfg)
      * create 入口即拒绝（§1.3 fail-fast），不延迟到 freeze */
     if (cfg->pool_n && cfg->pool_n < 3) return NULL;
 
-    sdbus_t* bus = (sdbus_t*)sdbus_plat_alloc(sizeof *bus, 0);
+    sdbus_t* bus = (sdbus_t*)sdbus_plat_alloc(sizeof *bus, SDBUS_ALIGN_U64);
     if (!bus) return NULL;
+    /* 同 buffer：sdbus_t 含 64 位原子（n_commits），对齐契约见
+     * sdbus_internal.h（api-review P1-2 补查：实例本体也受影响） */
+    if ((uintptr_t)bus % SDBUS_ALIGN_U64) {
+        sdbus_plat_free(bus);
+        return NULL;
+    }
     memset(bus, 0, sizeof *bus);
 
     bus->magic       = SDBUS_BUS_MAGIC;

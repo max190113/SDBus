@@ -4,6 +4,7 @@
 
 #include <sdbus/sdbus.h>
 #include "sdbus_plat.h"
+#include <string.h>
 
 /* ---- magic ---- */
 #define SDBUS_BUS_MAGIC    UINT32_C(0x53444255)  /* 'SDBU' */
@@ -68,6 +69,14 @@ typedef struct {
 /* GNU99-compatible check: data and its trailing uint64_t arrays share 8-byte alignment. */
 typedef char sdbuf_data_alignment_check[offsetof(sdbuf_t, data) % 8u == 0 ? 1 : -1];
 
+/* 分配对齐契约（api-review P1-2）：sdbuf_t 头内含 64 位共享原子
+ * （seq），尾部元数据也是 uint64_t 数组；上断言只锁"相对偏移"，基址
+ * 对齐必须由分配方按此值显式请求。ARMv7 上 gcc 把 64 位原子编成
+ * ldrexd/strexd（要求 8 字节对齐，非对齐 = UNDEFINED/alignment fault，
+ * 表现为 SIGBUS 而非变慢）；glibc malloc 在 32 位恰给 8 只是巧合，
+ * 换 newlib/自研池（最小对齐 4）即翻车 —— 这正是 spec 03 MCU 目标场。 */
+#define SDBUS_ALIGN_U64 8u
+
 /* 读与订阅共用的 pin/copy 路径。 */
 sdbuf_t* sdbus_core_pin(sdbus_t* bus, uint32_t* retries);
 void sdbus_core_unpin(sdbuf_t* b);
@@ -77,16 +86,50 @@ sdbus_status_t sdbus_core_copy_out(const sdbus_t* bus,
                                    sdbus_read_req_t* req,
                                    sdbus_read_meta_t* meta);
 
-/* data 末尾的 per-domain 完整序号与最后更新时间，元数据起点 8 字节对齐。 */
+/* data 尾部的 per-domain 完整序号与最后更新时间，元数据起点 8 字节对齐。
+ *
+ * 严格别名（api-review P2）：data 是 uint8_t 对象，直接以 uint64_t*
+ * 解引用违反 C11 别名规则（编译器有权将 data 区字节写与这里的 64 位
+ * 写重排）；统一改 memcpy 读写，-O2 下折叠为单条 64 位访存，零运行时
+ * 代价。禁止再引入 uint64_t* 直指 data 区的写法。 */
 #define SDBUF_META_OFF(data_size) \
     (((data_size) + 7u) & ~(size_t)7u)
-#define SDBUF_DSEQ(b, data_size) \
-    ((uint64_t*)((b)->data + SDBUF_META_OFF(data_size)))
-#define SDBUF_LAST_UPDATE_TS(b, data_size, n_domains) \
-    (SDBUF_DSEQ((b), (data_size)) + (n_domains))
 #define SDBUF_TOTAL(bus) \
     (sizeof(sdbuf_t) + SDBUF_META_OFF((bus)->data_size) + \
      2u * sizeof(uint64_t) * (bus)->n_domains)
+
+static inline uint64_t sdbuf_dseq_get(const sdbuf_t* b, size_t data_size,
+                                      size_t dom_id)
+{
+    uint64_t v;
+    memcpy(&v, b->data + SDBUF_META_OFF(data_size)
+                   + sizeof v * dom_id, sizeof v);
+    return v;
+}
+
+static inline void sdbuf_dseq_set(sdbuf_t* b, size_t data_size,
+                                  size_t dom_id, uint64_t v)
+{
+    memcpy(b->data + SDBUF_META_OFF(data_size) + sizeof v * dom_id,
+           &v, sizeof v);
+}
+
+/* last_update_ts[]：排在 dseq[] 之后的第二个 uint64_t 数组 */
+static inline uint64_t sdbuf_ts_get(const sdbuf_t* b, size_t data_size,
+                                    size_t n_domains, size_t dom_id)
+{
+    uint64_t v;
+    memcpy(&v, b->data + SDBUF_META_OFF(data_size)
+                   + sizeof v * (n_domains + dom_id), sizeof v);
+    return v;
+}
+
+static inline void sdbuf_ts_set(sdbuf_t* b, size_t data_size,
+                                size_t n_domains, size_t dom_id, uint64_t v)
+{
+    memcpy(b->data + SDBUF_META_OFF(data_size)
+             + sizeof v * (n_domains + dom_id), &v, sizeof v);
+}
 
 /* ---- 快照句柄（spec 02 §5.5；跨拍长持有） ---- */
 #define SDBUS_SNAP_MAGIC UINT32_C(0x534E4150)  /* 'SNAP' */
@@ -133,6 +176,9 @@ struct sdbus_s {
     uint64_t           last_dirty[SDBUS_MAX_DOMAINS]; /* 最后写入的提交序号 */
     uint8_t            dirty[SDBUS_MAX_DOMAINS];      /* 本拍已写，一域一字节 */
 };
+/* 同 sdbuf 检查：实例本体的 64 位原子（n_commits）也要求 8 字节
+ * 对齐 —— 分配方按 SDBUS_ALIGN_U64 请求（instance.c）*/
+typedef char sdbus_n_commits_align_check[offsetof(struct sdbus_s, n_commits) % 8u == 0 ? 1 : -1];
 
 /* ---- 内部工具 ---- */
 uint64_t sdbus_fnv1a64(const char* s, size_t len);
