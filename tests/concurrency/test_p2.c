@@ -3,9 +3,7 @@
  *             T14 版本化新鲜度 dseq
  * 多线程：T1 无撕裂（4 读者 + 1 提交者，帧内金丝雀）
  *         T10/T17 不相交域并发写 + 串行 commit（TSan 主战场）
- *         T16 并发 read × deactivate→re-freeze（仅 ASan：§4 控制面与
- *             数据面之间的 layout 重算属契约内的外部同步边界，TSan 会
- *             如实报告该边界上的写读，非协议缺陷）
+ *         T16 单向 deactivate 与活动读者并发
  * 同一份源码编成两个 target：TSan（并发序）与 ASan+UBSan（内存）。 */
 #include <sdbus/sdbus.h>
 #include <pthread.h>
@@ -386,53 +384,59 @@ static void t10_disjoint(void)
     sdbus_destroy(b);
 }
 
-/* T16：并发 read × deactivate→re-freeze（不崩不 UAF；仅 ASan）
- * 注：§4 把 freeze/deactivate 划归控制面，layout 重算与数据面的
- * 隔离靠调用方外部串行化；本用例只验证内存安全与状态机路径。 */
-#if !defined(SDBUS_TEST_TSAN)
-static void* t16_reader(void* p)
+/* T16: one-way deactivate while transient readers are active. */
+static _Atomic uint32_t g_lifecycle_started;
+
+static void* lifecycle_reader(void* p)
 {
     rctx_t* c = (rctx_t*)p;
-    uint16_t v[3];
-    sdbus_read_req_t rq = { .value_buf = v, .value_cap = sizeof v };
-    sdbus_read_meta_t m;
+    uint16_t values[3];
+    sdbus_read_req_t req = { .value_buf = values, .value_cap = sizeof values };
+    sdbus_read_meta_t meta;
+
+    sdbus_status_t rc = sdbus_read(c->b, c->dom, &req, &meta);
+    if (rc != SDBUS_OK)
+        TCHECK(0, "T16 initial read", __LINE__);
+    atomic_fetch_add(&g_lifecycle_started, 1);
+
     while (!atomic_load_explicit(c->stop, memory_order_relaxed)) {
-        sdbus_status_t r = sdbus_read(c->b, c->dom, &rq, &m);
-        /* RUN→OK；BUILD/DEAD→ENOTRUN/ENOTBUILD；其余皆非法 */
-        if (r != SDBUS_OK && r != SDBUS_E_NOTRUN)
-            TCHECK(0, "T16 read must be OK or ENOTRUN", __LINE__);
+        rc = sdbus_read(c->b, c->dom, &req, &meta);
+        if (rc != SDBUS_OK && rc != SDBUS_E_NOTRUN)
+            TCHECK(0, "T16 read after deactivate", __LINE__);
     }
     return NULL;
 }
 
-static void t16_deactivate_race(void)
+static void t16_deactivate_once(void)
 {
     sdbus_t* b = build_std(4);
     sdbus_domain_t cell = dom_at(b, "cellpack");
     _Atomic int stop = 0;
+    atomic_store(&g_lifecycle_started, 0);
 
-    pthread_t rs[3];
-    rctx_t rc = { b, cell, &stop };
-    for (int i = 0; i < 3; i++)
-        pthread_create(&rs[i], NULL, t16_reader, &rc);
-
-    for (int k = 0; k < 20; k++) {
-        int ok = 0;
-        for (int try = 0; try < 200 && !ok; try++)
-            if (sdbus_deactivate(b) == SDBUS_OK && sdbus_freeze(b) == SDBUS_OK)
-                ok = 1;
-        CHECK(ok, "T16 re-freeze eventually succeeds");
+    pthread_t readers[3];
+    rctx_t ctx = { b, cell, &stop };
+    size_t n_readers = 0;
+    for (; n_readers < 3; n_readers++) {
+        if (pthread_create(&readers[n_readers], NULL, lifecycle_reader, &ctx)) {
+            CHECK(0, "T16 create reader");
+            break;
+        }
     }
-    atomic_store(&stop, 1);
-    for (int i = 0; i < 3; i++) pthread_join(rs[i], NULL);
 
-    uint16_t v[3];
-    sdbus_read_req_t rq = { .value_buf = v, .value_cap = sizeof v };
-    sdbus_read_meta_t m;
-    CHECK(sdbus_read(b, cell, &rq, &m) == SDBUS_OK, "T16 alive after cycles");
+    while (atomic_load(&g_lifecycle_started) != n_readers) sched_yield();
+    CHECK(sdbus_deactivate(b) == SDBUS_OK, "T16 deactivate");
+    atomic_store(&stop, 1);
+    for (size_t i = 0; i < n_readers; i++) pthread_join(readers[i], NULL);
+
+    uint16_t values[3];
+    sdbus_read_req_t req = { .value_buf = values, .value_cap = sizeof values };
+    sdbus_read_meta_t meta;
+    CHECK(sdbus_read(b, cell, &req, &meta) == SDBUS_E_NOTRUN,
+          "T16 read after joined readers");
+    CHECK(sdbus_freeze(b) == SDBUS_E_NOTBUILD, "T16 cannot restart");
     sdbus_destroy(b);
 }
-#endif /* SDBUS_TEST_TSAN */
 
 int main(void)
 {
@@ -444,10 +448,7 @@ int main(void)
 
     t1_no_tearing();
     t10_disjoint();
-#if !defined(SDBUS_TEST_TSAN)
-    t16_deactivate_race();
-#endif
-
+    t16_deactivate_once();
     if (atomic_load(&g_fail)) {
         printf("%d FAILURES\n", atomic_load(&g_fail));
         return 1;

@@ -43,7 +43,7 @@ static void t7_state_machine(void)
     CHECK(sdbus_commit(b) == SDBUS_E_NOTRUN, "commit before freeze = NOTRUN");
     CHECK(sdbus_read(b, sdbus_domain_at(b, 0),
                      NULL, NULL) == SDBUS_E_NOTRUN, "read before freeze");
-    CHECK(sdbus_deactivate(b) == SDBUS_E_NOTRUN, "deactivate in BUILD");
+    CHECK(sdbus_deactivate(b) == SDBUS_E_NOTRUN, "deactivate before RUN");
 
     /* freeze 成功 → RUN */
     CHECK(sdbus_freeze(b) == SDBUS_OK, "freeze ok");
@@ -51,8 +51,8 @@ static void t7_state_machine(void)
     CHECK(sdbus_deactivate(b) == SDBUS_OK, "deactivate in RUN");
     CHECK(sdbus_deactivate(b) == SDBUS_E_NOTRUN, "double deactivate");
     CHECK(sdbus_read(b, sdbus_domain_at(b, 0),
-                     NULL, NULL) == SDBUS_E_NOTRUN, "read in BUILD = NOTRUN");
-    CHECK(sdbus_freeze(b) == SDBUS_OK, "re-freeze");
+                     NULL, NULL) == SDBUS_E_NOTRUN, "read in DEAD = NOTRUN");
+    CHECK(sdbus_freeze(b) == SDBUS_E_NOTBUILD, "freeze after deactivate rejected");
     CHECK(sdbus_register_domain(b,
         &(sdbus_domain_desc_t){ .name = "late" }) == NULL,
         "register after RUN rejected");

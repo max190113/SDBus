@@ -57,9 +57,6 @@ sdbus_status_t sdbus_pool_init(sdbus_t* bus)
         bus->pool[i] = b;
     }
     bus->pool_total     = SDBUF_TOTAL(bus);
-    bus->pool_data_size = bus->data_size;
-    bus->pool_n_domains = bus->n_domains;
-
     bus->seq_gen = 0;
     memset(bus->last_dirty, 0, sizeof bus->last_dirty);
     memset(bus->dirty, 0, sizeof bus->dirty);
@@ -67,59 +64,6 @@ sdbus_status_t sdbus_pool_init(sdbus_t* bus)
     /* spec 04 §3.3 固化①：发布 seq=0 全零初始版本（epoch=1），
      * RUN 态首次 read 无需先经过 commit */
     sdbus_a_store_rlx32(&bus->pool[0]->epoch, 1);
-    sdbus_a_store_rel_ptr(&bus->front, bus->pool[0]);
-    sdbus_a_store_rlx_ptr(&bus->back, bus->pool[1]);
-    return SDBUS_OK;
-}
-
-/* ---- 池重置（re-freeze，spec 02 §7a：不释放池，复用） ----
- * deactivate→再 freeze 期间在飞读者不 UAF 的机制：
- *   BUILD 态新读者被状态机挡在 pin 之前，在飞 pin 必然有限并自行
- *   unpin → acquire 读到全部 refcnt==0 即与读者建立 happens-before，
- *   此后重置/重建均安全；
- *   布局未变（data_size/n_domains 不变）→ 原地重置，池地址不动；
- *   布局变了（deactivate 后增删域）→ 等归零后 fini+init 安全重建。
- *   持 snapshot 跨 deactivate 属契约违反（§7 debug assert），release
- *   构建表现为等待超时 E_BUSY（调用方 unref 后重试）。 */
-sdbus_status_t sdbus_pool_drain(sdbus_t* bus)
-{
-    const uint64_t deadline_ms = 10;
-    uint64_t t0 = sdbus_plat_now_us() / 1000u;
-
-    for (;;) {
-        uint32_t pinned = 0;
-        for (uint32_t i = 0; i < bus->pool_n_cfg; i++)
-            if (sdbus_a_load_acq32(&bus->pool[i]->refcnt)) { pinned = 1; break; }
-        if (!pinned) return SDBUS_OK;
-        if (sdbus_plat_now_us() / 1000u - t0 > deadline_ms)
-            return SDBUS_E_BUSY;
-    }
-}
-
-sdbus_status_t sdbus_pool_reset(sdbus_t* bus)
-{
-    sdbus_status_t rc = sdbus_pool_drain(bus);
-    if (rc) return rc;
-
-    if (bus->pool_total != SDBUF_TOTAL(bus)) {   /* 布局变了：安全重建 */
-        sdbus_pool_fini(bus);
-        return sdbus_pool_init(bus);
-    }
-
-    for (uint32_t i = 0; i < bus->pool_n_cfg; i++) {
-        sdbuf_t* b = bus->pool[i];
-        memset(b, 0, SDBUF_TOTAL(bus));   /* 此刻无任何并发访问者 */
-        b->magic = SDBUS_BUF_MAGIC;
-        sdbus_a_init32(&b->refcnt, 0);
-        sdbus_a_init32(&b->epoch, 0);
-        sdbus_a_store_rlx64(&b->seq, 0);   /* 同 pool_init：port 层初始化 */
-    }
-    bus->pool_data_size = bus->data_size;
-    bus->pool_n_domains = bus->n_domains;
-    bus->seq_gen = 0;
-    memset(bus->last_dirty, 0, sizeof bus->last_dirty);
-    memset(bus->dirty, 0, sizeof bus->dirty);
-    sdbus_a_store_rlx32(&bus->pool[0]->epoch, 1);   /* 重新发布初版 */
     sdbus_a_store_rel_ptr(&bus->front, bus->pool[0]);
     sdbus_a_store_rlx_ptr(&bus->back, bus->pool[1]);
     return SDBUS_OK;

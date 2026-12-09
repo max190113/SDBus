@@ -7,9 +7,10 @@
  * 订阅和运行诊断见 sdbus_ext.h。
  *
  * @section sec_conc 并发契约（spec 02 §4）
- *  - create/register/freeze/deactivate/destroy : 构建线程（外部串行）
+ *  - create/register/freeze/deactivate/destroy : 生命周期线程（外部串行）
  *  - write_frame/write_packed/replace_packed/commit : 宿主线程（外部串行）
- *  - read/snapshot/lookup/域查询               : 任意线程（freeze 后）
+ *  - read/snapshot_ref/lookup                  : 任意线程（RUN 态）
+ *  - snapshot_read/unref                       : 任意线程（snapshot 生命周期内）
  *
  * @section sec_err 错误模型（spec 02 §7）
  *  全部 API 返回 sdbus_status_t（构建函数以 NULL 表示失败）；校验类
@@ -34,8 +35,7 @@ extern "C" {
 
 /** 总线实例：不完全类型，句柄 opaque，内部结构对使用者隔离。 */
 typedef struct sdbus_s sdbus_t;
-/** 域句柄：BUILD 期 sdbus_register_domain() 产出，进程内唯一、
- *  跨 RUN 代不转移（re-freeze 后新代布局需重新注册/校验）。 */
+/** 域句柄：BUILD 期 sdbus_register_domain() 产出，仅在所属实例存活期间有效。 */
 typedef struct sdbus_domain_s* sdbus_domain_t;
 /** 状态码，取值见 SDBUS_OK 起的错误枚举。 */
 typedef int sdbus_status_t;
@@ -45,8 +45,8 @@ enum {
     SDBUS_OK = 0,           /**< 成功 */
     SDBUS_E_INVAL,          /**< 参数/契约违反 */
     SDBUS_E_BUSY,           /**< 池尽（fail-fast，零副作用） */
-    SDBUS_E_NOTRUN,         /**< BUILD 态调用运行期 API */
-    SDBUS_E_NOTBUILD,       /**< RUN 态调用构建期 API */
+    SDBUS_E_NOTRUN,         /**< 非 RUN 态调用运行期 API */
+    SDBUS_E_NOTBUILD,       /**< 非 BUILD 态调用构建期 API */
     SDBUS_E_NOENT,          /**< 预留（lookup 未命中现以 NULL 表示） */
     SDBUS_E_NAMETOOLONG,    /**< 预留（名字超长现并入 E_INVAL） */
     SDBUS_E_FULL,           /**< 预留（配额满现并入 E_INVAL） */
@@ -97,10 +97,10 @@ typedef struct {
 sdbus_t*       sdbus_create(const sdbus_config_t* cfg);
 
 /**
- * @brief  销毁总线实例。
+ * @brief  销毁总线实例并释放其全部资源。
  * @param  bus 总线句柄，NULL 为合法 no-op。
- * @note   线程契约：构建线程；须先 deactivate（§7a：不允许带 pin
- *         销毁——防御断言在 Core 内）。
+ * @note   销毁前必须停止所有 API 调用并释放全部 snapshot。可从任意状态
+ *         调用；RUN 态下也可先用 deactivate 停止 RUN-only 操作。
  */
 void           sdbus_destroy(sdbus_t* bus);
 
@@ -108,21 +108,19 @@ void           sdbus_destroy(sdbus_t* bus);
  * @brief  BUILD→RUN：布局冻结、池就绪、发布 seq=0 初始全零版本。
  * @param  bus 总线句柄。
  * @retval SDBUS_OK         进入 RUN 态
- * @retval SDBUS_E_NOTBUILD 已在 RUN 态
+ * @retval SDBUS_E_NOTBUILD 当前不在 BUILD 态
  * @retval SDBUS_E_*        布局/配额校验失败，仍处 BUILD
  * @note   动态模式在此步计算布局（值区/ts/quality 三段拼接）。
  */
 sdbus_status_t sdbus_freeze(sdbus_t* bus);
 
 /**
- * @brief  RUN→BUILD（§7a）：原子翻转状态，挡住此后新读者/写者。
+ * @brief  RUN→DEAD：原子关闭实例；布局与池保留到 destroy。
  * @param  bus 总线句柄。
- * @retval SDBUS_OK       回到 BUILD 态
- * @retval SDBUS_E_NOTRUN 本就处于 BUILD 态
- * @note   已 pin 的快照在 BUILD 态仍可读（池未释放）；pin 排空、
- *         池重置与 pub_gen 自增（快照/订阅跨代失效）延迟到下一次
- *         freeze —— 持快照跨 deactivate 会让 freeze 等待排空，
- *         先 unref 再 freeze。
+ * @retval SDBUS_OK       进入 DEAD 态
+ * @retval SDBUS_E_NOTRUN 当前不处于 RUN 态
+ * @note   不释放内存；已 pin 的 snapshot 在 unref 前仍可读。此实例不能
+ *         再 freeze 或注册；布局变化请创建新实例。
  */
 sdbus_status_t sdbus_deactivate(sdbus_t* bus);
 
@@ -197,9 +195,8 @@ sdbus_status_t sdbus_freeze_static(sdbus_t* bus, const sdbus_layout_t* lay);
  * @param  bus  总线句柄（RUN 态）。
  * @param  name 域名。
  * @return 域句柄；未命中返回 NULL（错误码通道不置位）。
- * @note   任意线程；仅在 RUN 态可查：re-freeze 重建窗口
- *         （deactivate 之后、freeze 完成）返回 NULL 而非旧表。
- *         在飞查询由 freeze 侧等待退出后才重建名字表，无 UAF 窗口。
+ * @note   任意线程；仅在 RUN 态可查。freeze 后名字表不可变；
+ *         生命周期结束后返回 NULL。
  */
 sdbus_domain_t sdbus_lookup_domain(sdbus_t* bus, const char* name);
 
@@ -397,8 +394,7 @@ sdbus_snapshot_t* sdbus_snapshot_ref(sdbus_t* bus);
 /**
  * @brief  从快照读指定域（版本 = ref 时刻冻结的 seq）。
  * @return 语义同 sdbus_read()。快照自 ref 起内容冻结，unref 前
- *         始终可读（含 deactivate 后的 BUILD 态）；re-freeze 由
- *         freeze 的 pin 排空结构性阻断（持快照则 freeze 等待）。
+ *         始终可读（包括 deactivate 后）；destroy 前必须 unref。
  * @note   任意线程；同一快照可并发读（只读引用）。
  */
 sdbus_status_t    sdbus_snapshot_read(const sdbus_snapshot_t* snap,

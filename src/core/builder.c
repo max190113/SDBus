@@ -176,52 +176,27 @@ static sdbus_status_t compute_layout(sdbus_t* bus)
     return SDBUS_OK;
 }
 
-/* 控制面在飞查询归零：lookup 等“任意线程”契约 API 与 freeze 的
- * nametab 重建互斥（§7a 控制面版；超时 E_BUSY 同 pool drain 语义：
- * 调用方违契约长持时重试，而非静默破坏） */
-static sdbus_status_t q_drain(sdbus_t* bus)
-{
-    const uint64_t deadline_ms = 10;
-    uint64_t t0 = sdbus_plat_now_us() / 1000u;
-
-    for (;;) {
-        if (!sdbus_a_load_acq32(&bus->q_refs)) return SDBUS_OK;
-        if (sdbus_plat_now_us() / 1000u - t0 > deadline_ms)
-            return SDBUS_E_BUSY;
-    }
-}
-
 sdbus_status_t sdbus_freeze(sdbus_t* bus)
 {
     if (!bus || bus->magic != SDBUS_BUS_MAGIC) return SDBUS_E_INVAL;
-    if (sdbus_a_load_acq32(&bus->state) == SDBUS_S_RUN)  return SDBUS_E_NOTBUILD;
-    if (sdbus_a_load_acq32(&bus->state) != SDBUS_S_BUILD) return SDBUS_E_INVAL;
+    if (sdbus_a_load_acq32(&bus->state) != SDBUS_S_BUILD)
+        return SDBUS_E_NOTBUILD;
     if (bus->n_domains == 0) return SDBUS_E_INVAL;
-    if (bus->static_layout) return SDBUS_E_INVAL;/* 静态装配过：只可 freeze_static 重装 */
+    if (bus->static_layout) return SDBUS_E_INVAL;/* 静态布局须走 freeze_static */
 
     sdbus_status_t rc;
-    /* 预校验空域（不修改任何字段），再等在飞 lookup 与 snapshot 归零 ——
-     * 避免 E_BUSY 时已改写 domains/data_size/nametab 导致旧快照越界读 */
+    /* 预校验空域，失败时不改写布局。 */
     for (size_t i = 0; i < bus->n_domains; i++)
         if (!bus->domains[i].n_points || !bus->domains[i].types)
             return SDBUS_E_INVAL;
-    if ((rc = q_drain(bus))) return rc;
-    if (bus->pool && (rc = sdbus_pool_drain(bus))) return rc;
 
     if ((rc = compute_layout(bus))) return rc;
     if ((rc = sdbus_nametab_build(bus))) return rc;
 
-    /* 池：§7a 不释放，复用（布局变化才重建；上方已 drain，此时全部
-     * refcnt==0 且 state==BUILD，不会有新 pin 进来） */
-    if (bus->pool) rc = sdbus_pool_reset(bus);
-    else           rc = sdbus_pool_init(bus);
-    if (rc) return rc;
+    if ((rc = sdbus_pool_init(bus))) return rc;
 
     /* 建池/布局完成。RUN 发布 release：与读者 acquire 读建可见性链 ——
-     * 看到 RUN 即能安全读 domains 布局与已发布 front（内含池发布）。
-     * pub_gen 为共享原子：poll 读者越过入口 state 检查后可能并发读
-     * （deactivate→freeze 窗口，见 sdbus_internal.h） */
-    sdbus_a_fetch_add_rlx32(&bus->pub_gen, 1);
+     * 看到 RUN 即能安全读 domains 布局与已发布 front（内含池发布）。 */
     sdbus_a_store_rel32(&bus->state, SDBUS_S_RUN);
     return SDBUS_OK;
 }
@@ -235,8 +210,8 @@ sdbus_status_t sdbus_freeze(sdbus_t* bus)
 sdbus_status_t sdbus_freeze_static(sdbus_t* bus, const sdbus_layout_t* lay)
 {
     if (!bus || bus->magic != SDBUS_BUS_MAGIC) return SDBUS_E_INVAL;
-    if (sdbus_a_load_acq32(&bus->state) == SDBUS_S_RUN)  return SDBUS_E_NOTBUILD;
-    if (sdbus_a_load_acq32(&bus->state) != SDBUS_S_BUILD) return SDBUS_E_INVAL;
+    if (sdbus_a_load_acq32(&bus->state) != SDBUS_S_BUILD)
+        return SDBUS_E_NOTBUILD;
     if (bus->n_domains && !bus->static_layout) return SDBUS_E_INVAL;
                                               /* 动态注册过：静态/动态不混用 */
     if (!lay || !lay->doms || lay->n_domains == 0 ||
@@ -285,21 +260,7 @@ sdbus_status_t sdbus_freeze_static(sdbus_t* bus, const sdbus_layout_t* lay)
             if (strcmp(lay->doms[i].name, lay->doms[j].name) == 0)
                 return SDBUS_E_INVAL;
 
-    /* 在飞 lookup 与 snapshot 归零前不碰 domains/布局（E_BUSY 零副作用） */
     sdbus_status_t rc;
-    if ((rc = q_drain(bus))) return rc;
-    if (bus->pool && (rc = sdbus_pool_drain(bus))) return rc;
-
-    size_t old_n = bus->n_domains;
-    size_t old_ds = bus->data_size;
-    uint8_t old_static = bus->static_layout;
-
-    /* 旧域句柄失效（追加审计 P0-2）：静态 re-freeze 可减少域数，
-     * 旧 &domains[k]（k ≥ 新 n_domains）若保留 magic 会被
-     * sdbus_domain_check 误判有效，按旧 region 越界写新池。
-     * 装配前先作废全部旧句柄，再逐域重建 */
-    for (uint32_t i = 0; i < bus->n_domains; i++)
-        bus->domains[i].magic = 0;
 
     /* 装配：域对象内容指向外部 const（除 name 内嵌拷贝），零构建期分配 */
     for (uint32_t i = 0; i < lay->n_domains; i++) {
@@ -325,26 +286,18 @@ sdbus_status_t sdbus_freeze_static(sdbus_t* bus, const sdbus_layout_t* lay)
     /* 名字表照建（一次性小开销；极致裁剪归 MCU 阶段 gc-sections 话题）。
      * 池与 RUN 发布与动态 freeze 完全同路——读路径一致才有 T19 可比性。 */
     if ((rc = sdbus_nametab_build(bus))) goto rollback;
-    if (bus->pool) rc = sdbus_pool_reset(bus);
-    else           rc = sdbus_pool_init(bus);
+    rc = sdbus_pool_init(bus);
     if (rc) goto rollback;
 
-    sdbus_a_fetch_add_rlx32(&bus->pub_gen, 1);
     sdbus_a_store_rel32(&bus->state, SDBUS_S_RUN);
     return SDBUS_OK;
 
 rollback:
-    /* 首次 freeze_static 遭遇 OOM 时彻底清回未装配态（不把 static_layout=1
-     * 锁死在半构建 bus 上）；不用栈上大数组备份 domains 以免撑爆 MCU 栈 */
-    if (old_n == 0) {
-        for (uint32_t i = 0; i < lay->n_domains; i++)
-            bus->domains[i].magic = 0;
-        bus->n_domains     = 0;
-        bus->data_size     = 0;
-        bus->static_layout = old_static;
-    } else {
-        bus->data_size     = old_ds;
-        bus->static_layout = old_static;
-    }
+    /* Failed first assembly returns to the empty BUILD state, allowing retry. */
+    for (uint32_t i = 0; i < lay->n_domains; i++)
+        bus->domains[i].magic = 0;
+    bus->n_domains     = 0;
+    bus->data_size     = 0;
+    bus->static_layout = 0;
     return rc;
 }

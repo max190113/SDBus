@@ -1,7 +1,7 @@
 /* SDBus P6 测试 — 错误/边界路径补测（api-review 覆盖缺口矩阵回落）
  * 覆盖面：BUILD 态守卫、注册/配额/名字表异常、freeze_static 迷你布局、
  * 写路径契约拒绝（frame/packed/replace）、快照 API 守卫、池 pin 阻塞
- * E_BUSY、deactivate→freeze 往返、validate 定向破坏、周期订阅、
+ * E_BUSY、单向 deactivate、validate 定向破坏、周期订阅、
  * ts_unit=MS、平台对齐分配。 */
 #include <sdbus/sdbus_ext.h>
 #include "sdbus_internal.h"
@@ -318,7 +318,7 @@ int main(void)
     CHECK(sdbus_poll_copy(wb, &sub, &pe, 1, &pm) == SDBUS_OK, "F poll3");
     CHECK(pm.delivered == 1 && sv[0] == 1, "F poll due");  /* 到期交付 */
 
-    /* 快照守卫 + happy + E_BUSY + re-freeze 往返 */
+    /* 快照守卫 + happy + 生命周期关闭后的 snapshot */
     CHECK(!sdbus_snapshot_ref(NULL), "F snap ref null");
     sdbus_snapshot_t* snap = sdbus_snapshot_ref(wb);
     CHECK(snap, "F snap");
@@ -333,19 +333,22 @@ int main(void)
     CHECK(sdbus_snapshot_read(snap, dmono, &sr, &rm) == SDBUS_E_INVAL, "F sr cap");
     sdbus_snapshot_unref(NULL);                          /* NULL：合法 no-op */
 
-    /* 持 pin 走 deactivate → freeze：10ms 等待后 E_BUSY（§7a） */
-    CHECK(sdbus_deactivate(wb) == SDBUS_OK, "F deact");
-    CHECK(sdbus_poll_copy(wb, &sub, &pe, 1, &pm) == SDBUS_E_NOTRUN, "F poll build");
-    CHECK(sdbus_freeze(wb) == SDBUS_E_BUSY, "F freeze busy");
-    sdbus_snapshot_unref(snap);
-    CHECK(sdbus_freeze(wb) == SDBUS_OK, "F refreeze");    /* 池重置路径 */
-    CHECK(sdbus_validate(wb) == SDBUS_OK, "F validate run");
-
-    /* 统计口径 */
+    /* 关闭前的统计值可读。 */
     sdbus_get_stats(wb, NULL);
     sdbus_get_stats(wb, &st);
     CHECK(st.commits >= 3, "F stats commits");
     CHECK(st.busy == 0, "F stats busy");
+
+    /* deactivate 进入 DEAD，不释放仍被 pin 的 buffer；snapshot 仍可读。 */
+    CHECK(sdbus_deactivate(wb) == SDBUS_OK, "F deact");
+    CHECK(sdbus_poll_copy(wb, &sub, &pe, 1, &pm) == SDBUS_E_NOTRUN,
+          "F poll dead");
+    sr.value_cap = sizeof rv;
+    CHECK(sdbus_snapshot_read(snap, dmono, &sr, &rm) == SDBUS_OK,
+          "F snapshot remains readable after deactivate");
+    CHECK(sdbus_freeze(wb) == SDBUS_E_NOTBUILD, "F cannot refreeze");
+    sdbus_snapshot_unref(snap);
+    CHECK(sdbus_validate(wb) == SDBUS_OK, "F validate dead");
 
     sdbus_dump(wb, stdout);
     sdbus_dump(wb, NULL);
@@ -457,7 +460,7 @@ int main(void)
         sdbus_layout_t lay_dup = { .n_domains = 2, .data_size = 32, .doms = dup_doms };
         CHECK(sdbus_freeze_static(sb, &lay_dup) == SDBUS_E_INVAL, "J2 dup reject");
 
-        /* J3: 静态 re-freeze 域缩减作废旧句柄 */
+        /* J3: 静态布局冻结后不可原地换布局或重新进入 RUN */
         sdbus_layout_dom_t two_doms[2] = {
             { .name = "d0", .n_points = 1, .types = jt,
               .value_off = 0, .value_size = 4, .ts_off = 4, .quality_off = 8 },
@@ -470,10 +473,11 @@ int main(void)
         CHECK(old_d1 != NULL, "J3 d1 exists");
         CHECK(sdbus_deactivate(sb) == SDBUS_OK, "J3 deactivate");
         sdbus_layout_t lay1 = { .n_domains = 1, .data_size = 16, .doms = two_doms };
-        CHECK(sdbus_freeze_static(sb, &lay1) == SDBUS_OK, "J3 shrink to 1");
+        CHECK(sdbus_freeze_static(sb, &lay1) == SDBUS_E_NOTBUILD,
+              "J3 reject in-place layout change");
         sdbus_wr_ent_t jw = ent(0, SDBUS_T_U32, 42);
-        CHECK(sdbus_write_frame(sb, old_d1, &jw, 1) == SDBUS_E_INVAL,
-              "J3 stale handle rejected");
+        CHECK(sdbus_write_frame(sb, old_d1, &jw, 1) == SDBUS_E_NOTRUN,
+              "J3 writes rejected after deactivate");
         sdbus_destroy(sb);
 
         /* J4: register_points 乘法溢出拒绝 */
@@ -485,8 +489,7 @@ int main(void)
                   == SDBUS_E_INVAL, "J4 mul overflow");
         sdbus_destroy(ob);
 
-        /* J5: 持旧快照跨 deactivate + 新增域 + freeze E_BUSY，旧快照带 meta 读安全，
-         * 未冻结新域被拒绝 */
+        /* J5: snapshot 在 DEAD 生命周期内仍使用原布局；不能追加新域。 */
         sdbus_t* xb = mk_bus(3, SDBUS_TS_US);
         sdbus_point_desc_t xpt[1] = { { "x0", SDBUS_T_U32 } };
         sdbus_domain_t xd0 = reg_dom(xb, "x0", xpt, 1);
@@ -497,18 +500,16 @@ int main(void)
         sdbus_snapshot_t* snap = sdbus_snapshot_ref(xb);
         CHECK(snap != NULL, "J5 snap");
         CHECK(sdbus_deactivate(xb) == SDBUS_OK, "J5 deactivate");
-        sdbus_domain_t xd1 = reg_dom(xb, "x1", xpt, 1);
-        CHECK(xd1 != NULL, "J5 add dom1");
-        CHECK(sdbus_freeze(xb) == SDBUS_E_BUSY, "J5 freeze busy");
+        CHECK(sdbus_register_domain(xb,
+                  &(sdbus_domain_desc_t){ .name = "x1" }) == NULL,
+              "J5 cannot register after deactivate");
+        CHECK(sdbus_freeze(xb) == SDBUS_E_NOTBUILD, "J5 cannot refreeze");
         uint32_t xv = 0;
         sdbus_read_req_t xr = { .value_buf = &xv, .value_cap = sizeof xv };
         sdbus_read_meta_t xm;
         CHECK(sdbus_snapshot_read(snap, xd0, &xr, &xm) == SDBUS_OK &&
               xv == 0x1234 && xm.last_dirty == 1, "J5 old dom meta ok");
-        CHECK(sdbus_snapshot_read(snap, xd1, &xr, &xm) == SDBUS_E_INVAL,
-              "J5 unfrozen dom rejected");
         sdbus_snapshot_unref(snap);
-        CHECK(sdbus_freeze(xb) == SDBUS_OK, "J5 freeze after unref");
         sdbus_destroy(xb);
     }
 

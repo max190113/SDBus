@@ -30,8 +30,7 @@ sdbus_status_t sdbus_sub_init(sdbus_t* bus, sdbus_sub_t* sub,
         for (size_t i = 0; i < bus->n_domains; i++)
             if (interest[i] > 1) return SDBUS_E_INVAL;
 
-    /* 清零后填：订阅绑定本代 RUN；游标不跨 re-freeze 使用（poll 时代数
-     * 失配即 E_INVAL）
+    /* 清零后填：订阅绑定这个唯一 RUN 生命周期。
      * base/last_seq = 当前发布版本；**不隐式交付当前版本**——要初始
      * 全量的调用方在建游标时读同一基准（spec 05 §3 counterpart） */
     memset(sub, 0, sizeof *sub);
@@ -41,10 +40,8 @@ sdbus_status_t sdbus_sub_init(sdbus_t* bus, sdbus_sub_t* sub,
         if (v) sub->n_interest++;
     }
 
-    /* 基准版本经 pin 协议读（§7.2 修复，兼封 §三.3 窗口）：refcnt
-     * 挡住回收 + 与发布 release 链建立 happens-before，seq 读无
-     * 竞争。pin 内部复核 state —— entry 检查到 pin 之间被
-     * deactivate 则 E_NOTRUN fail-fast，不留半填充的 sub */
+    /* 基准版本经 pin 协议读：refcnt 挡住回收 + 与发布 release 链建立
+     * happens-before，seq 读无竞争。pin 内部复核 state。 */
     uint32_t retries = 0;
     sdbuf_t* f = sdbus_core_pin(bus, &retries);
     if (!f) return SDBUS_E_NOTRUN;
@@ -55,7 +52,6 @@ sdbus_status_t sdbus_sub_init(sdbus_t* bus, sdbus_sub_t* sub,
     sub->mode      = (uint8_t)mode;
     sub->every_n   = every_n;
     sub->owner_bus = bus;
-    sub->owner_gen = sdbus_a_load_rlx32(&bus->pub_gen);  /* 共享原子 */
     sub->magic     = SDBUS_SUB_MAGIC;
     return SDBUS_OK;
 }
@@ -66,9 +62,7 @@ static sdbus_status_t poll_entry(sdbus_t* bus, const sdbus_sub_t* sub)
     if (!bus || bus->magic != SDBUS_BUS_MAGIC) return SDBUS_E_INVAL;
     if (sdbus_a_load_acq32(&bus->state) != SDBUS_S_RUN) return SDBUS_E_NOTRUN;
     if (!sub || sub->magic != SDBUS_SUB_MAGIC) return SDBUS_E_INVAL;
-    /* 跨生命周期旧订阅：游标不跨代使用，fail-fast（pub_gen 共享原子） */
-    if (sub->owner_bus != (void*)bus ||
-        sub->owner_gen != sdbus_a_load_rlx32(&bus->pub_gen))
+    if (sub->owner_bus != (void*)bus)
         return SDBUS_E_INVAL;
     return SDBUS_OK;
 }

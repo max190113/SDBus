@@ -11,13 +11,15 @@
 ## 2. 构建期状态机
 
 ```
-BUILD → freeze() → RUN → deactivate() → BUILD
+BUILD → freeze() → RUN → deactivate() → DEAD
 ```
 
 - BUILD：注册域 / 信号 / 布局策略，数据结构可动态构建。
 - freeze()：生成运行期只读结构（名字表 / 布局 / 元数据），此后不可变。
 - RUN：实时读写路径，全部使用 handle；运行期只读查询接口可用。
-- deactivate()：退出 RUN 回 BUILD 后才允许修改；不存在运行期热修改。
+- deactivate()：关闭实例并进入 DEAD；不释放池，已 pin 的 snapshot 仍可读。
+- DEAD：不可重新 freeze 或修改布局；释放所有 snapshot 并停止 API 调用后 destroy。
+- 布局变化通过创建新实例完成；需要切换时由上层协调新旧实例，不在原实例复用池。
 
 静态头文件注册与 YAML + 代码生成两种配置方式均产出同一 BUILD 入口，
 运行期 Core 无差异。

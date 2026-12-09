@@ -94,10 +94,7 @@ void sdbus_get_stats(sdbus_t* bus, sdbus_stats_t* out)
     out->busy      = sdbus_a_load_rlx32(&bus->n_busy);
     out->retries   = sdbus_a_load_rlx32(&bus->n_retries);
 
-    /* 追加审计 P1-3：pool 数组扫描必须在 pin 保护圈内 —— 本线程
-     * 持有 f 的 pin 时，re-freeze 的 pool_drain 必等本 pin 归零
-     * 才可能 fini+重建 pool；unpin 后裸读 bus->pool[i] 会撞换池
-     * UAF（"任意线程"契约下可执行）。unpin 移到函数末尾 */
+    /* 持有 f 的 pin 期间扫描池；destroy 必须等所有 API 调用结束。 */
 
     /* pinned / pinned_gap（spec 02 §5.6 RocksDB 吸收）：注意
      * 「读到 refcnt>0 后持有者可能已 unpin、写者可能已把该 buffer

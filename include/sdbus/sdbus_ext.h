@@ -28,7 +28,7 @@ typedef enum {
 
 /**
  * 订阅游标：调用方存储（固定大小，零堆分配），sdbus_sub_init 之后
- * 除 magic/owner_* 外的字段 Core 可改写，调用方不要直接读写。
+ * 除 magic/owner_bus/owner_gen 外的字段 Core 可改写，调用方不要直接读写。
  * @warning 禁止 memcpy 复制已 init 的订阅；一个订阅同一时刻只允许
  *          一个线程使用（不同订阅可并行）。
  * @note    interest 按域 ID 索引；每个交付项/视图独立报告 changed，
@@ -41,8 +41,8 @@ typedef struct {
     uint32_t  every_n;      /**< PERIODIC 模式的 N >= 1 */
     uint64_t  base_seq;     /**< 建立时版本序号（周期相位原点） */
     uint64_t  last_seq;     /**< 最近成功交付版本；初始 = base_seq */
-    void*     owner_bus;    /**< 绑定的 bus（RUN 生命周期内有效） */
-    uint32_t  owner_gen;    /**< bus->pub_gen 建立快照，跨代即失效 */
+    void*     owner_bus;    /**< 绑定的 bus（实例生命周期内有效） */
+    uint32_t  owner_gen;    /**< 保留字段；当前实例只有一个 RUN 生命周期 */
     uint32_t  magic;        /**< 内部契约（勿动） */
 } sdbus_sub_t;
 

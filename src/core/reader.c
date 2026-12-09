@@ -4,25 +4,12 @@
 #include "sdbus_internal.h"
 #include <string.h>
 
-/* ---- pin / unpin（spec 02 §5.2 伪码 + §7a 两级接力保护） ----
+/* ---- pin / unpin（spec 02 §5.2 伪码） ----
  * 读到稳定 buffer 即 pin 成功；unpin 前 buffer 不会被选为新 back。
- * 两级接力防止 re-freeze 期间 memset/free 池与在飞读者竞争：
- *   1. 入口先在 bus->q_refs（永不被 pool_reset 动）上做 Dekker 配对：
- *        读者：q_refs++ (sc) → load state (acquire)
- *        重置：store state=BUILD (release) → fence(sc) → q_drain (acquire)
- *      若读者看到非 RUN，不碰 bus->front / b->refcnt 直接退，绝不撞
- *      pool_reset 的 memset 或 pool_fini 的 free。
- *   2. 看到 RUN 后在 q_refs 保护圈内完成 b->refcnt++ 与 front/epoch
- *      双重校验，再 q_refs-- (release) 交棒给 b->refcnt：freeze 的
- *      q_drain (acquire) 先于 pool_drain (acquire) 执行，必见 b->refcnt>=1
- *      并等读者 unpin。 */
+ * 生命周期结束不复用或释放池；调用方必须在 destroy 前停止所有读者。 */
 sdbuf_t* sdbus_core_pin(sdbus_t* bus, uint32_t* retries)
 {
-    sdbus_a_fetch_add_sc32(&bus->q_refs, 1);
-    if (sdbus_a_load_acq32(&bus->state) != SDBUS_S_RUN) {
-        sdbus_a_fetch_sub_rel32(&bus->q_refs, 1);
-        return NULL;
-    }
+    if (sdbus_a_load_acq32(&bus->state) != SDBUS_S_RUN) return NULL;
     for (;;) {
         sdbuf_t* b = (sdbuf_t*)sdbus_a_load_acq_ptr(&bus->front);
         uint32_t e = sdbus_a_load_rlx32(&b->epoch);
@@ -40,13 +27,11 @@ sdbuf_t* sdbus_core_pin(sdbus_t* bus, uint32_t* retries)
             sdbus_a_fetch_add_rlx32(&bus->n_retries, 1);
             continue;
         }
-        /* §7a 复核：deactivate 后不再 pin，交由调用方返回 ENOTRUN */
+        /* 若生命周期已关闭，撤销本次 pin；pool 仍由调用方负责销毁。 */
         if (sdbus_a_load_acq32(&bus->state) != SDBUS_S_RUN) {
             sdbus_a_fetch_sub_rel32(&b->refcnt, 1);
-            sdbus_a_fetch_sub_rel32(&bus->q_refs, 1);
             return NULL;
         }
-        sdbus_a_fetch_sub_rel32(&bus->q_refs, 1);
         return b;
     }
 }
@@ -73,15 +58,12 @@ sdbus_status_t sdbus_core_copy_out(const sdbus_t* bus,
                dom->n_points);
 
     if (meta) {
-        /* 版本化新鲜度：dseq 随版本走，旧快照如实报旧拍（§5.5/T14）。
-         * 按 pool_data_size / pool_n_domains 寻址尾部元数据，确保
-         * BUILD 态新增域或 freeze E_BUSY 后旧 snapshot 仍按其缓冲
-         * 真实布局读取，不越界 */
+        /* 版本化新鲜度：布局在首次 freeze 后不变，旧快照可安全读取。 */
         meta->version.seq       = sdbus_a_load_rlx64(&b->seq);
         meta->version.commit_ts = b->commit_ts;
-        meta->last_dirty  = sdbuf_dseq_get(b, bus->pool_data_size, dom->id);
+        meta->last_dirty  = sdbuf_dseq_get(b, bus->data_size, dom->id);
         meta->last_update_ts =
-            sdbuf_ts_get(b, bus->pool_data_size, bus->pool_n_domains, dom->id);
+            sdbuf_ts_get(b, bus->data_size, bus->n_domains, dom->id);
         meta->updated_this_seq =
             (uint8_t)(meta->version.seq != 0
                       && meta->last_dirty == meta->version.seq);
@@ -134,12 +116,10 @@ sdbus_status_t sdbus_snapshot_read(const sdbus_snapshot_t* snap,
 {
     /* magic 校验自身即防野指针值/已 unref 的 snap（T8 同型） */
     if (!snap || snap->magic != SDBUS_SNAP_MAGIC) return SDBUS_E_INVAL;
-    /* 域必须属于本 bus（state=0：跨 deactivate 的 BUILD 态读取合法，
-     * §7a——池未释放，snapshot 已 pin 的 buffer 内容稳定） */
+    /* 布局在 deactivate 后保持不变；snapshot 在 unref 前仍可读。 */
     sdbus_status_t rc = sdbus_domain_check(snap->bus, dom, 0);
     if (rc) return rc;
-    /* 拒绝用旧快照读取 deactivate 后新注册的未冻结域 */
-    if (dom->id >= snap->bus->pool_n_domains) return SDBUS_E_INVAL;
+    if (dom->id >= snap->bus->n_domains) return SDBUS_E_INVAL;
     if (!req || !req->value_buf ||
         req->value_cap < dom->region.value_size) return SDBUS_E_INVAL;
 

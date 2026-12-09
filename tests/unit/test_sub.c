@@ -1,7 +1,7 @@
 /* SDBus 订阅与 poll 测试（spec 05 §3）
  * 覆盖：更新/周期两种模式的到期判定、复制/借用两种交付、同值写入
  * 仍算更新、跳拍合并（不补发中间版本）、非关注域不触发、空 commit
- * 不触发更新订阅、校验零副作用（游标不动）、跨 re-freeze 代数失效、
+ * 不触发更新订阅、校验零副作用（游标不动）、deactivate 后停止 poll、
  * 借用占住候选池时写者 E_BUSY（慢适配器纪律）。 */
 #include <sdbus/sdbus_ext.h>
 #include <stdio.h>
@@ -455,22 +455,18 @@ static void t_slow_borrow(void)
     sdbus_destroy(b3);
 }
 
-/* 跨代失效：不跨 re-freeze 使用旧游标/掩码（spec 05 §3） */
+/* deactivate 终止实例生命周期；订阅不能让实例重新进入 RUN。 */
 static void t_generation(sdbus_t* b, sdbus_sub_t* old)
 {
     CHECK(sdbus_deactivate(b) == SDBUS_OK, "deactivate");
-    CHECK(sdbus_freeze(b) == SDBUS_OK, "re-freeze");
     sdbus_poll_meta_t mt;
-    CHECK(sdbus_poll_copy(b, old, NULL, 0, &mt) == SDBUS_E_INVAL,
-          "old sub across re-freeze E_INVAL");
+    CHECK(sdbus_poll_copy(b, old, NULL, 0, &mt) == SDBUS_E_NOTRUN,
+          "poll after deactivate E_NOTRUN");
     view_ctx_t vc = { .vals = { 0 } };
-    CHECK(sdbus_poll_view(b, old, view_cb, &vc, &mt) == SDBUS_E_INVAL,
-          "old sub view E_INVAL");
-    /* 新代重建：布局未变，池重置后 seq 回 0，新订阅照常用 */
-    CHECK(sdbus_sub_init(b, old, NULL, SDBUS_SUB_UPDATES, 0) == SDBUS_OK,
-          "rebuild sub in new generation");
-    CHECK(sdbus_poll_copy(b, old, NULL, 0, &mt) == SDBUS_OK &&
-          mt.delivered == 0, "new sub sane");
+    CHECK(sdbus_poll_view(b, old, view_cb, &vc, &mt) == SDBUS_E_NOTRUN,
+          "poll view after deactivate E_NOTRUN");
+    CHECK(sdbus_sub_init(b, old, NULL, SDBUS_SUB_UPDATES, 0) == SDBUS_E_NOTRUN,
+          "cannot initialize sub after deactivate");
 }
 
 int main(void)

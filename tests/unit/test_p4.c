@@ -121,14 +121,12 @@ static void t19_golden(void)
     CHECK(sdbus_freeze_static(b, &sdbus_schema_demo) == SDBUS_E_NOTBUILD,
           "sc reject while RUN");
 
-    /* deactivate → 同表重装（re-freeze 静态版）。且此刻动态 freeze
-     * 也必须被 static_layout 守卫拒掉（静态装配过的 bus 终生不走
-     * compute_layout，杜绝两种布局来源混装） */
+    /* deactivate 是终态；不能通过动态或静态 freeze 重启该实例。 */
     CHECK(sdbus_deactivate(b) == SDBUS_OK, "sc deactivate");
-    CHECK(sdbus_freeze(b) == SDBUS_E_INVAL, "sc freeze rejected after static");
-    CHECK(sdbus_freeze_static(b, &sdbus_schema_demo) == SDBUS_OK,
-          "sc re-freeze same table");
-    CHECK(sdbus_validate(b) == SDBUS_OK, "sc validate after refreeze");
+    CHECK(sdbus_freeze(b) == SDBUS_E_NOTBUILD, "sc freeze after deactivate");
+    CHECK(sdbus_freeze_static(b, &sdbus_schema_demo) == SDBUS_E_NOTBUILD,
+          "sc static freeze after deactivate");
+    CHECK(sdbus_validate(b) == SDBUS_OK, "sc validate after deactivate");
 
     sdbus_destroy(b);
 

@@ -51,7 +51,6 @@ tests/              unit（单线程）/ concurrency（多线程）/ mcu / bench
 | `pool[]` | `pool_n` 块等大小版本缓冲；`pool_n_cfg` create 期定死 |
 | `front` / `back`（原子指针） | 已发布版本 / 在写 staging。front 是读者安全的唯一凭据 |
 | `seq_gen` | 提交序号发生器，commit 时递增 |
-| `pub_gen` | 每次成功 freeze +1，订阅对象跨代即 fail-fast |
 | `dirty[]` / `last_dirty[]` | 每域"本拍已写"标记 / "最后写入的提交序号" → lazy 底版还原判据 |
 | `n_commits/n_busy/n_retries` | 全原子观测计数（TSan 认可的任意线程读法） |
 | `static_layout` | freeze_static 装配标记 → destroy 时跳过 free（零拷数据存活契约） |
@@ -128,7 +127,7 @@ if (B->last_dirty[dom->id] > b->valid_thru && !B->dirty[dom->id])
 
 back 是复用的 staging：未写的点残留的是**两拍前**的数据，必须从 front 归位。
 `dirty` 标志区分"pending 已发布"与"pending 在本 staging"两态。
-`valid_thru`/`last_dirty` 都挂在 buffer 上随版本走， donc 判据天然跨 re-freeze 正确。
+`valid_thru`/`last_dirty` 都挂在 buffer 上随版本走，判据在池轮转中保持正确。
 
 ### 5.3 commit 发布顺序（L280-366，顺序铁律）
 
@@ -166,10 +165,9 @@ flowchart LR
 
 - `snapshot_ref` = pin 当前 front 并**长持**：不占候选池（ref>0 的块 commit 自动排除），
   池尽压力体现在写端 E_BUSY；
-- deactivate（§7a）**只原子翻 state**；drain/pool 重置/pub_gen++ 全部**延迟到下次 freeze**：
-  已 pin 的快照在 BUILD 态仍可读，freeze 遇未释放 pin → drain 10ms 超时返 E_BUSY（调用方
-  unref 后重试），助记：`deactivate → freeze E_BUSY → snapshot_unref → freeze OK`；
-- 布局变化（re-register 后）→ 池 fini+init 重建；布局不变 → 复用。
+- deactivate（§7a）原子进入 DEAD，不释放布局、名字表或池；已 pin 的快照仍可读。
+- 实例只 freeze 一次；改变布局时创建新实例。destroy 前，宿主停止所有 API 调用并
+  unref 快照；destroy 负责最终释放。
 
 ## 8. 状态机与构建期（`instance.c` + `builder.c`）
 
@@ -178,12 +176,12 @@ stateDiagram-v2
     [*] --> BUILD : sdbus_create(cfg)
     BUILD --> BUILD : register / freeze_static 校验失败留在 BUILD
     BUILD --> RUN : freeze（compute_layout → nametab → pool → state release）
-    RUN --> BUILD : deactivate（只翻 state，drain 延迟）
-    BUILD --> RUN : 再 freeze（drain 等 pin 归零 → 池复用或重建）
+    RUN --> DEAD : deactivate（保留资源至 destroy）
+    DEAD --> [*] : destroy
     BUILD --> [*] : destroy
 ```
 
-- 守卫进位：BUILD 调运行 API → E_NOTRUN；RUN 调构建 API → E_NOTBUILD；
+- 守卫进位：非 RUN 态调用运行 API → E_NOTRUN；非 BUILD 态调用构建 API → E_NOTBUILD；
   伪 handle/magic 破坏 → E_INVAL（test_p0/p6 钉死）；
 - `compute_layout`（builder L203-219）：点序紧密、ts 4 对齐、域间 8 对齐；
 - `freeze_static`：从 `sdbus_layout_t`（gen_binding.py 产出）**零拷装配**——types/pnames 指
@@ -233,7 +231,7 @@ Day 2 建立"生命周期直觉"（§7-§8 对应）：
 | pin 双校验/无撕裂 | `concurrency/test_p2.c` T1 金丝雀 |
 | lazy 还原/隔拍兜底 | `unit/test_p1.c` T12/T13 |
 | 订阅两模式/游标零副作用 | `unit/test_sub.c` |
-| deactivate→freeze E_BUSY 往返 | `unit/test_p6.c` F 段 |
+| 单向 deactivate 与 snapshot 生命周期 | `unit/test_p6.c` F/J5 段 |
 | freeze_static==动态 golden | `unit/test_p4.c` T19 |
 | 状态机/伪 handle | `unit/test_p0.c` |
 | 观测竞争回归 | `concurrency/test_stats_race.c` |

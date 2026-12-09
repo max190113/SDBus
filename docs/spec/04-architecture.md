@@ -149,7 +149,7 @@ sequenceDiagram
     end
 ```
 
-### 3.3 生命周期与在飞读者（deactivate 安全性，spec 02 §7a）
+### 3.3 生命周期与在飞读者（spec 02 §7a）
 
 ```mermaid
 sequenceDiagram
@@ -161,11 +161,11 @@ sequenceDiagram
     H->>S: register_domain / register_points ×N
     H->>S: freeze（发布 seq=0 全零初始版本）→ RUN
     R->>S: snapshot_ref → pin buffer c（跨拍持有）
-    H->>S: deactivate → BUILD（池不释放，仅归位簿记）
-    Note over S: c 仍被 pin → 免改写保护持续，无 UAF
-    H->>S: register 改造 → freeze → RUN（c 避开，照常安全）
+    H->>S: deactivate → DEAD（不再接受新运行操作）
+    Note over S: c 仍被 pin → 布局和池保持不变，snapshot 仍可读
     R->>S: snapshot_read(c) / snapshot_unref
-    H->>S: destroy → DEAD（debug 断言全部 pins==0）
+    H->>S: 停止其他 API 调用并 destroy（debug 断言全部 pins==0）
+    H->>H: 布局变化时另建实例 B：BUILD → RUN
 ```
 
 **本文固化之一**：freeze 的动作包含**发布 seq=0 的全零初始版本**
@@ -182,9 +182,9 @@ stateDiagram-v2
     [*] --> BUILD: create
     BUILD --> BUILD: register_domain / register_points
     BUILD --> RUN: freeze<br/>(布局+名字表+池清零+发布 seq=0)
-    RUN --> BUILD: deactivate<br/>(池保留 / 在飞 pin 保持)
+    RUN --> DEAD: deactivate<br/>(保留布局/池到 destroy)
     BUILD --> DEAD: destroy
-    RUN --> DEAD: destroy<br/>(debug: 断言 pins==0 且无 snapshot)
+    RUN --> DEAD: destroy<br/>(先外部停止所有 API 调用)
 
     note right of RUN
         唯一数据面运行态
@@ -202,11 +202,11 @@ stateDiagram-v2
 | RUN | write_frame / commit | 宿主串行契约 | RUN | §3.1 时序；池尽 E_BUSY |
 | RUN | read / snapshot_ref 等 | — | RUN | pin 协议；BUILD 早期调用者此处不可能 |
 | BUILD | read / snapshot_ref | — | BUILD | 返回 ENOTRUN（§7a 一致错误路径） |
-| RUN | deactivate | 无在飞写（宿主串行自然满足） | BUILD | 归位 front/back/dirty/last_dirty；池不释放 |
-| BUILD/RUN | destroy | （debug）pins==0 | DEAD | 释放池与实例；断言失败 → abort+诊断 |
+| RUN | deactivate | — | DEAD | 禁止新运行操作；布局、名字表和池保留 |
+| BUILD/RUN/DEAD | destroy | 外部停止所有 API 调用；debug pins==0 | 已释放 | 释放池与实例；断言失败 → abort+诊断 |
 
 要点：**状态只能在宿主（生命周期所有者）线程推进**；读者线程对状态机
-只读（受 front 保护），两者解耦是 §7a 安全性的根基。
+只读；销毁前的调用排空由宿主负责。
 
 ### 4.2 buffer 状态机（池成员的一生）
 
@@ -232,10 +232,9 @@ FRONT=已上屏、GHOST=in-flight fence 未过。池尺寸公式
 
 ### 4.3 两个状态机的正交关系
 
-实例态（BUILD/RUN）与 buffer 态（FREE/BACK/FRONT/GHOST）**相互独立**：
-deactivate 只把实例拉回 BUILD，不触碰 buffer 态——被 pin 的 buffer 停留
-GHOST，直到读者 unref；这也是「deactivate 不产生 UAF」在状态机视角的
-表述。
+实例态（BUILD/RUN/DEAD）与 buffer 态（FREE/BACK/FRONT/GHOST）**相互独立**：
+deactivate 只关闭运行入口，不触碰 buffer 态——已 pin 的 buffer 停留
+GHOST，直到读者 unref；destroy 前宿主必须排空所有读者。
 
 ## 5. 内存布局（图示）
 

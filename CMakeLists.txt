@@ -146,7 +146,7 @@ if (NOT SDBUS_CFG_STATIC_SCHEMA AND NOT CMAKE_SYSTEM_NAME STREQUAL "Generic")
     sdbus_add_test(test_sub tests/unit/test_sub.c 0 "${SDBUS_TEST_SAN}")
     sdbus_add_test(test_sub_mt tests/concurrency/test_sub_mt.c 0 "${SDBUS_TEST_SAN}")
     sdbus_add_test(test_stats_race tests/concurrency/test_stats_race.c 0 "${SDBUS_TEST_SAN}")
-    # 控制面并发窗口：lookup × re-freeze（slots UAF / pub_gen 竞争回归）
+    # lookup × 生命周期关闭：不可变布局下并发查询安全
     sdbus_add_test(test_lookup_race tests/concurrency/test_lookup_race.c 0 "${SDBUS_TEST_SAN}")
     sdbus_add_test(p3 tests/unit/test_p3.c 0 "${SDBUS_TEST_SAN}")
     sdbus_add_test(test_p6 tests/unit/test_p6.c 0 "${SDBUS_TEST_SAN}")

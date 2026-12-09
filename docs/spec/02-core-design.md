@@ -120,15 +120,9 @@ struct sdbus_s {
 | create / register_* / freeze / deactivate | 单线程（构建期外部同步） | 状态机构建段 |
 | write_frame / commit | **单线程或外部串行化** | 都操作 back，commit 发布 back，并发会撕裂快照 |
 | write_frame（不同域）×N 线程 | 允许 | 区段内存不相交（可选声明，v0 标注但压测覆盖） |
-| read / snapshot_ref / snapshot_read / unref | 任意线程、任意时刻（freeze 后） | pin 协议保护 |
-| lookup / observe 族 | 任意线程（lookup 仅 RUN 态：re-freeze 重建窗口返回 NULL） | lookup 经 q_refs 配对（§7a 控制面版）；其余为 freeze 定稿只读数据 |
-
-§7a 补充（追加审计）：lookup 与 re-freeze 的 nametab 重建（free+realloc
-slots）之间需要与数据面同型的 Dekker 配对（读者 `q_refs++→复核 state` /
-重建方 `state→BUILD→drain q_refs`），否则"任意线程"契约下在飞 lookup
-撞 rebuild = use-after-free；deactivate 侧加单向 SC 栅栏封 TSO 硬件上
-"状态字滞留写缓冲 + drain 读到过期计数"的 SB（store-buffering）窗口
-——该窗口同样威胁数据面 pin 协议，栅栏统一封堵，冷路径零热路径开销。
+| read / snapshot_ref | 任意线程（RUN 态） | pin 协议保护 |
+| snapshot_read / unref | 任意线程（持有 snapshot 时，包括 DEAD） | pin 保持该版本至 unref |
+| lookup / observe 族 | 任意线程（lookup 仅 RUN 态） | freeze 后布局与名字表不可变；销毁必须与全部 API 调用外部同步 |
 
 ## 5. 并发协议（本文核心）
 
@@ -278,8 +272,7 @@ snapshot_unref(snap):      unpin(b)
   （读端争用实测成为瓶颈时替换）。其「每架构内存序表」即本仓库
   TSan 跨编译验证（scripts/run_tsan.sh, clang）的方法论源头。
 - **ck_epoch / folly hazptr**（EBR / Hazard Pointers）：主体机制不吸收
-  —— 池 ≤16，cand 扫描即时。实践吸收两条：计数器独占缓存行（→O8）；
-  folly domain 的批量回收阈值思想 → pool_drain 时限参数化。
+  —— 池 ≤16，cand 扫描即时。实践吸收计数器独占缓存行（→O8）。
 - **kernel percpu-refcount**：O7「refcnt 分片」的 SOTA 参考；其
   无争用每 CPU 分片 / 争用自动退化原子的策略，优于静态分片。
 - **iceoryx** chunk 池：工业级最近同类（chunk header 自校验 + 引用
@@ -322,7 +315,7 @@ snapshot_unref(snap):      unpin(b)
 sdbus_t*       sdbus_create(const sdbus_config_t* cfg);   /* pool_n/名字上限等 */
 void           sdbus_destroy(sdbus_t*);
 sdbus_status_t sdbus_freeze(sdbus_t*);          /* BUILD→RUN */
-sdbus_status_t sdbus_deactivate(sdbus_t*);      /* RUN→BUILD，语义见 §7a */
+sdbus_status_t sdbus_deactivate(sdbus_t*);      /* RUN→DEAD；不释放资源 */
 
 /* BUILD 期注册（类型化声明） */
 sdbus_domain_t sdbus_register_domain(sdbus_t*, const sdbus_domain_desc_t*);
@@ -398,42 +391,23 @@ sdbus_status_t sdbus_validate(sdbus_t*);   /* 分层自校验：bus→域→布�
 
 - 返回 `sdbus_status_t`：`SDBUS_OK / EINVAL(参数/契约) / EBUSY(池尽) /
   ENOTRUN|ENOTBUILD(状态机错位) / ENAMETOOLONG / ENOENT(lookup未命中)`。
-- 契约违反（同域并发写、持 snapshot 时 deactivate）在 debug 构建用
+- 契约违反（同域并发写、持 snapshot 时 destroy）在 debug 构建用
   assert 拦截，release 构建尽力返回错误。
 - 不设 errno、不分配于读路径。
 
-### 7a. deactivate / destroy 与在飞读者的语义
+### 7a. 单向生命周期与在飞读者
 
-- **deactivate 不释放池内存**：只归位簿记（front/back/dirty/last_dirty）。
-  在飞 read() 的瞬态 pin 在 deactivate → 再 freeze 全程保持有效
-  （pin 的免改写保护独立于状态机），re-freeze 后被 pin 的 buffer 照常
-  被避开，无 UAF。
-- **BUILD 态 read / snapshot_ref 返回 ENOTRUN**（freeze 前后语义一致的
-  错误路径）。
-- **destroy 才释放池**：debug 构建断言全部 buffer pins==0 且无持有中
-  snapshot；release 构建尽力检测并吐告警。
-- 池尺寸等 create 期参数跨 deactivate/re-freeze 不变（重建池属 destroy
-  级操作）。
-
-**P2 实现落地（2026-12 回写）**
-
-- **re-freeze 复用池（不新建）**：`freeze` 若已有池则走 `pool_reset`，
-  否则走 `pool_init`。`pool_reset` = 先 `pool_drain`（10 ms deadline 轮询
-  全池 `refcnt==0`，acquire 读；超时 → E_BUSY 零副作用返回），随后若
-  `pool_total != SDBUF_TOTAL(bus)`（布局变化）则 fini+init，否则就地
-  整体清零 + magic + `atomic_init` + 簿记归零 + 重新发布 front/back。
-  好处：deactivate → 改布局 → re-freeze 不必 destroy，且长期持有
-  snapshot 的宿主会得到明确的 E_BUSY 而非 UAF。
-- **pin 内 state 复核（Dekker 配对）**：读者在 pin 成功返回前再 acquire
-  读一次 `state`，非 RUN 则 unpin 并返回 NULL（read → ENOTRUN）。
-  必要性：读者存在「过状态检查 → 尚未 refcnt++」的窗口，drain 若只看
-  refcnt 就可能漏掉它，随后清零/重建该 buffer → UAF。配对关系：
-  读者 `fetch_add(refcnt, relaxed)` 之后 `load state(acquire)`；reset 方
-  `store state(release)` 之后 `load refcnt(acquire)`。二者共同保证
-  「见 RUN ⇒ 其计数已先于 drain 的读」与「见 BUILD ⇒ 自行退让」二者之一。
-  单核/多核均成立（这是标准 Dekker 型交互，依赖两侧各自 acquire）。
-- **state 字段原子化**：`sdbus_state_t state` → `_Atomic uint32_t`。
-  freeze 末尾 release 发布 RUN；所有 API 入口 acquire 检查。
+- **实例只冻结一次**：`BUILD → RUN → DEAD`。`deactivate` 原子关闭 RUN
+  并进入 DEAD；之后注册与 freeze 都拒绝。布局变化由上层创建新实例处理。
+- **deactivate 不释放资源**：在飞读操作可完成；已 pin 的 snapshot 在
+  `unref` 前可继续读取，因为布局和池都保持不变。
+- **destroy 才释放池与实例**：调用方必须先停止所有 API 调用并 unref
+  全部 snapshot；debug 构建断言 buffer pins 为零。销毁不与读者并发。
+- 单向状态移除 re-freeze 专用的 `q_refs`、`pub_gen`、控制面 drain、
+  pool drain/reset 及其重建期间的快照布局保护。数据面 pin/refcnt 仍负责
+  运行期 buffer 回收与 snapshot 长持有。
+- **状态可见性**：freeze 末尾 release 发布 RUN；运行 API acquire 检查状态。
+  DEAD 之后实例内存仍由所有者持有，直到 destroy。
 
 ## 8. 平台抽象
 
@@ -468,7 +442,7 @@ freeze 时 key 全集已知 → 构建定长开地址表（构建期保证零冲
 | T13 | 稀疏更新压测：仅 10% 域更新，其余域跨多拍值稳定 | lazy + last_dirty |
 | T14 | 新鲜度：meta.last_dirty 与写入历史一致，旧快照可识别旧域 | 新鲜度硬需求 |
 | T15 | 类型校验：错型写入返回 EINVAL，不越界 | 类型化域安全 |
-| T16 | freeze 后从未写过的域，commit 后读到全零（非残渣）；deactivate→再 freeze 期间并发 read 不崩不 UAF | F1 初始化 / §7a |
+| T16 | 活动读者与单向 deactivate 并发安全；实例不能重新 freeze | lifecycle test |
 | T17 | 4 线程 write_frame 不同域（一域一线程）+ 串行 commit，TSan 干净 | dirty 一域一字节无竞争 |
 | T18 | 内省自洽：point_info 偏移总和 == domain_value_size，绑定层可完整生成 | F5 |
 | T19 | 生成布局表与 freeze 现算结果逐字段相等（n_domains/data_size/域区域四字段/每点 type/点名），外加坏表拒绝、静态/动态不混用、重装、生成访问器偏移 == point_info 报信偏移 | 静态模式 golden（§13-3）——**已落地**（test_p4） |
