@@ -73,7 +73,9 @@ sdbus_domain_t sdbus_lookup_domain(sdbus_t* bus, const char* name)
      * 进入保护圈之后才允许触碰 nt 的任何共享字段（slots/cap/mask
      * —— TSan 实测：圈外的 nt->slots 普通读仍撞 rebuild 的 free，
      * 这正是第一版改法被抓住的缺陷） */
-    sdbus_a_fetch_add_rlx32(&bus->q_refs, 1);
+    /* SC 计数加：与 deactivate/destroy 的 SC fence 成对（x86 零成本，
+     * ARM 全屏障），封弱序硬件上的 store-buffering 窗口 */
+    sdbus_a_fetch_add_sc32(&bus->q_refs, 1);
     if (sdbus_a_load_acq32(&bus->state) != SDBUS_S_RUN) {
         sdbus_a_fetch_sub_rel32(&bus->q_refs, 1);
         return NULL;

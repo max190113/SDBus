@@ -305,6 +305,14 @@ static void t_view(sdbus_t* b, sdbus_domain_t A, sdbus_sub_t* old_sub)
           mt.delivered == 1 && vc.vals[0] == 77, "re-view next seq");
     CHECK(sdbus_poll_view(b, &sv, NULL, NULL, &mt) == SDBUS_E_INVAL, "fn NULL");
 
+    /* sub_init 失败零副作用：非法 interest 值不得清零已有有效订阅 */
+    sdbus_sub_t saved = sv;
+    uint8_t bad_int[3] = { 0, 2, 0 };
+    CHECK(sdbus_sub_init(b, &sv, bad_int, SDBUS_SUB_UPDATES, 0) == SDBUS_E_INVAL,
+          "sub_init invalid interest fails");
+    CHECK(memcmp(&sv, &saved, sizeof sv) == 0,
+          "sub_init failure preserves existing sub");
+
     /* 世代失效由这里顺手验证（old_sub 传自 t_view 前一个用例）：
      * poll 一律 E_INVAL，不解释旧代游标 */
     (void)old_sub;

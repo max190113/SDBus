@@ -50,6 +50,17 @@ static void* reader(void* p)
     return NULL;
 }
 
+static void* stats_reader(void* p)
+{
+    (void)p;
+    while (!atomic_load(&g_stop)) {
+        sdbus_stats_t st;
+        sdbus_get_stats(g_bus, &st);
+        CHECK(st.pinned <= 4, "stats pinned sane");
+    }
+    return NULL;
+}
+
 int main(void)
 {
     g_bus = sdbus_create(&(sdbus_config_t){ .pool_n = 4 });
@@ -61,8 +72,9 @@ int main(void)
     CHECK(sdbus_register_points(g_bus, g_dom, k_pts, 2) == SDBUS_OK, "pts");
     CHECK(sdbus_freeze(g_bus) == SDBUS_OK, "freeze");
 
-    pthread_t rd;
+    pthread_t rd, srd;
     CHECK(pthread_create(&rd, NULL, reader, NULL) == 0, "thr");
+    CHECK(pthread_create(&srd, NULL, stats_reader, NULL) == 0, "stats thr");
 
     /* 构建线程：re-freeze 循环（q_refs drain 亚微秒级查询，
      * 不应出现 E_BUSY；出现即配对协议退化） */
@@ -74,6 +86,7 @@ int main(void)
     }
     atomic_store(&g_stop, 1);
     pthread_join(rd, NULL);
+    pthread_join(srd, NULL);
 
     /* 终态：RUN 下查询必须命中且句柄稳定 */
     CHECK(sdbus_lookup_domain(g_bus, "cell") == g_dom, "post-join hit");

@@ -86,6 +86,12 @@ sdbus_status_t sdbus_register_points(sdbus_t* bus, sdbus_domain_t dom,
     if (rc) return rc;
     if (dom->n_points) return SDBUS_E_INVAL;      /* 重复注册 */
     if (!pts || n == 0) return SDBUS_E_INVAL;
+    /* 尺寸安全（追加审计 P1）：n_points 是 u32，且三处 size_t 乘法
+     * （types/pn/点名 blob）不得回绕——否则小分配 + 越界写。
+     * 先校验再分配，失败零副作用 */
+    if (n > UINT32_MAX ||
+        n > SIZE_MAX / sizeof(sdbus_type_t) ||
+        n > SIZE_MAX / sizeof(const char*)) return SDBUS_E_INVAL;
 
     /* 只追加一次：类型表即冻结底稿，freeze 期从 desc[] 整体拷贝定稿 */
     sdbus_type_t* types = (sdbus_type_t*)sdbus_plat_alloc(n * sizeof *types, 0);
@@ -106,7 +112,14 @@ sdbus_status_t sdbus_register_points(sdbus_t* bus, sdbus_domain_t dom,
      * lookup，寻址仍走 index）：一整块 blob + 指针表，每点 strlen+1 字节，
      * 不用定长数组浪费 MCU 内存 */
     size_t total = 0;
-    for (size_t i = 0; i < n; i++) total += strlen(pts[i].name) + 1;
+    for (size_t i = 0; i < n; i++) {
+        size_t l = strlen(pts[i].name) + 1;   /* name 已校验 < NAME_MAX */
+        if (l > SIZE_MAX - total) {           /* 累加回绕防护 */
+            sdbus_plat_free(types);
+            return SDBUS_E_INVAL;
+        }
+        total += l;
+    }
     char* blob = (char*)sdbus_plat_alloc(total, 0);
     const char** pn =
         (const char**)sdbus_plat_alloc(n * sizeof *pn, 0);
@@ -187,15 +200,19 @@ sdbus_status_t sdbus_freeze(sdbus_t* bus)
     if (bus->static_layout) return SDBUS_E_INVAL;/* 静态装配过：只可 freeze_static 重装 */
 
     sdbus_status_t rc;
-    if ((rc = compute_layout(bus))) return rc;
-
-    /* 在飞 lookup 退出后才可重建名字表（q_refs Dekker 配对，
-     * 见 nametab.c）——否则 free slots 与并发 probe 竞争 = UAF */
+    /* 预校验空域（不修改任何字段），再等在飞 lookup 与 snapshot 归零 ——
+     * 避免 E_BUSY 时已改写 domains/data_size/nametab 导致旧快照越界读 */
+    for (size_t i = 0; i < bus->n_domains; i++)
+        if (!bus->domains[i].n_points || !bus->domains[i].types)
+            return SDBUS_E_INVAL;
     if ((rc = q_drain(bus))) return rc;
+    if (bus->pool && (rc = sdbus_pool_drain(bus))) return rc;
+
+    if ((rc = compute_layout(bus))) return rc;
     if ((rc = sdbus_nametab_build(bus))) return rc;
 
-    /* 池：§7a 不释放，复用（重置等全部 pin 归零；布局变化才重建；
-     * 持快照跨 deactivate → drain 超时 E_BUSY，调用方 unref 后重试） */
+    /* 池：§7a 不释放，复用（布局变化才重建；上方已 drain，此时全部
+     * refcnt==0 且 state==BUILD，不会有新 pin 进来） */
     if (bus->pool) rc = sdbus_pool_reset(bus);
     else           rc = sdbus_pool_init(bus);
     if (rc) return rc;
@@ -237,20 +254,52 @@ sdbus_status_t sdbus_freeze_static(sdbus_t* bus, const sdbus_layout_t* lay)
         /* 点尺寸和 == value_size：布局自洽硬约束（与 validate 同口径） */
         size_t vsz = 0;
         for (uint32_t p = 0; p < L->n_points; p++) {
-            if (sdbus_type_size(L->types[p]) == 0) return SDBUS_E_INVAL;
-            vsz += sdbus_type_size(L->types[p]);
+            size_t sz = sdbus_type_size(L->types[p]);
+            if (sz == 0 || sz > SIZE_MAX - vsz) return SDBUS_E_INVAL;
+            vsz += sz;
         }
         if (vsz != L->value_size) return SDBUS_E_INVAL;
 
-        /* 三段自序 + 越界 + 溢出（无符号回绕检测） */
+        /* 三段自序 + 越界 + 溢出（追加审计 P0-1：原写法
+         * `ts_off < value_off + value_size` 的加法可回绕，外部手写
+         * 布局表用 SIZE_MAX 附近偏移即可绕过校验 → 越界读写。
+         * 统一改减法形式：先证上界不溢出，再比较，全程无加法回绕） */
+        size_t np = L->n_points;
+        if (np > SIZE_MAX / 4u) return SDBUS_E_INVAL;
+        size_t ts_bytes = np * 4u;
         if (L->value_off < prev_end ||
+            L->value_size > SIZE_MAX - L->value_off ||
             L->ts_off < L->value_off + L->value_size ||
-            L->quality_off < L->ts_off + (size_t)L->n_points * 4)
+            ts_bytes > SIZE_MAX - L->ts_off ||
+            L->quality_off < L->ts_off + ts_bytes ||
+            np > SIZE_MAX - L->quality_off)
             return SDBUS_E_INVAL;
-        size_t end = L->quality_off + (size_t)L->n_points;
-        if (end < L->quality_off || end > lay->data_size) return SDBUS_E_INVAL;
+        size_t end = L->quality_off + np;
+        if (end > lay->data_size) return SDBUS_E_INVAL;
         prev_end = end;
     }
+    /* 重名预检（最多 64 域，冷路径零分配）：避免装配后才在 nametab_build
+     * 发现重名并产生半构建副作用 */
+    for (uint32_t i = 0; i < lay->n_domains; i++)
+        for (uint32_t j = i + 1; j < lay->n_domains; j++)
+            if (strcmp(lay->doms[i].name, lay->doms[j].name) == 0)
+                return SDBUS_E_INVAL;
+
+    /* 在飞 lookup 与 snapshot 归零前不碰 domains/布局（E_BUSY 零副作用） */
+    sdbus_status_t rc;
+    if ((rc = q_drain(bus))) return rc;
+    if (bus->pool && (rc = sdbus_pool_drain(bus))) return rc;
+
+    size_t old_n = bus->n_domains;
+    size_t old_ds = bus->data_size;
+    uint8_t old_static = bus->static_layout;
+
+    /* 旧域句柄失效（追加审计 P0-2）：静态 re-freeze 可减少域数，
+     * 旧 &domains[k]（k ≥ 新 n_domains）若保留 magic 会被
+     * sdbus_domain_check 误判有效，按旧 region 越界写新池。
+     * 装配前先作废全部旧句柄，再逐域重建 */
+    for (uint32_t i = 0; i < bus->n_domains; i++)
+        bus->domains[i].magic = 0;
 
     /* 装配：域对象内容指向外部 const（除 name 内嵌拷贝），零构建期分配 */
     for (uint32_t i = 0; i < lay->n_domains; i++) {
@@ -268,21 +317,34 @@ sdbus_status_t sdbus_freeze_static(sdbus_t* bus, const sdbus_layout_t* lay)
         d->region.ts_off      = L->ts_off;
         d->region.quality_off = L->quality_off;
     }
+
     bus->n_domains     = lay->n_domains;
     bus->data_size     = lay->data_size;
     bus->static_layout = 1;
 
     /* 名字表照建（一次性小开销；极致裁剪归 MCU 阶段 gc-sections 话题）。
-     * 池与 RUN 发布与动态 freeze 完全同路——读路径一致才有 T19 可比性。
-     * q_drain 同动态 freeze：在飞 lookup 退出后才重建 */
-    sdbus_status_t rc;
-    if ((rc = q_drain(bus))) return rc;
-    if ((rc = sdbus_nametab_build(bus))) return rc;
+     * 池与 RUN 发布与动态 freeze 完全同路——读路径一致才有 T19 可比性。 */
+    if ((rc = sdbus_nametab_build(bus))) goto rollback;
     if (bus->pool) rc = sdbus_pool_reset(bus);
     else           rc = sdbus_pool_init(bus);
-    if (rc) return rc;
+    if (rc) goto rollback;
 
     sdbus_a_fetch_add_rlx32(&bus->pub_gen, 1);
     sdbus_a_store_rel32(&bus->state, SDBUS_S_RUN);
     return SDBUS_OK;
+
+rollback:
+    /* 首次 freeze_static 遭遇 OOM 时彻底清回未装配态（不把 static_layout=1
+     * 锁死在半构建 bus 上）；不用栈上大数组备份 domains 以免撑爆 MCU 栈 */
+    if (old_n == 0) {
+        for (uint32_t i = 0; i < lay->n_domains; i++)
+            bus->domains[i].magic = 0;
+        bus->n_domains     = 0;
+        bus->data_size     = 0;
+        bus->static_layout = old_static;
+    } else {
+        bus->data_size     = old_ds;
+        bus->static_layout = old_static;
+    }
+    return rc;
 }

@@ -56,7 +56,9 @@ sdbus_status_t sdbus_pool_init(sdbus_t* bus)
                                             原子指令，见 sdbus_atomic.h） */
         bus->pool[i] = b;
     }
-    bus->pool_total = SDBUF_TOTAL(bus);
+    bus->pool_total     = SDBUF_TOTAL(bus);
+    bus->pool_data_size = bus->data_size;
+    bus->pool_n_domains = bus->n_domains;
 
     bus->seq_gen = 0;
     memset(bus->last_dirty, 0, sizeof bus->last_dirty);
@@ -79,7 +81,7 @@ sdbus_status_t sdbus_pool_init(sdbus_t* bus)
  *   布局变了（deactivate 后增删域）→ 等归零后 fini+init 安全重建。
  *   持 snapshot 跨 deactivate 属契约违反（§7 debug assert），release
  *   构建表现为等待超时 E_BUSY（调用方 unref 后重试）。 */
-static sdbus_status_t pool_drain(sdbus_t* bus)
+sdbus_status_t sdbus_pool_drain(sdbus_t* bus)
 {
     const uint64_t deadline_ms = 10;
     uint64_t t0 = sdbus_plat_now_us() / 1000u;
@@ -96,7 +98,7 @@ static sdbus_status_t pool_drain(sdbus_t* bus)
 
 sdbus_status_t sdbus_pool_reset(sdbus_t* bus)
 {
-    sdbus_status_t rc = pool_drain(bus);
+    sdbus_status_t rc = sdbus_pool_drain(bus);
     if (rc) return rc;
 
     if (bus->pool_total != SDBUF_TOTAL(bus)) {   /* 布局变了：安全重建 */
@@ -112,6 +114,8 @@ sdbus_status_t sdbus_pool_reset(sdbus_t* bus)
         sdbus_a_init32(&b->epoch, 0);
         sdbus_a_store_rlx64(&b->seq, 0);   /* 同 pool_init：port 层初始化 */
     }
+    bus->pool_data_size = bus->data_size;
+    bus->pool_n_domains = bus->n_domains;
     bus->seq_gen = 0;
     memset(bus->last_dirty, 0, sizeof bus->last_dirty);
     memset(bus->dirty, 0, sizeof bus->dirty);

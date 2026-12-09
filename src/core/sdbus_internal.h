@@ -165,6 +165,9 @@ struct sdbus_s {
     size_t             data_size;       /* 全域区段拼接总大小 */
     size_t             pool_total;      /* 建池时单 buffer 总字节数
                                            （reset 判断布局是否变化） */
+    size_t             pool_data_size;  /* 当前池匹配的数据区大小（供
+                                           BUILD 态跨拍 snapshot_read） */
+    size_t             pool_n_domains;  /* 当前池匹配的域数 */
 
     /* —— 数据面（freeze 建立）—— */
     sdbuf_t**          pool;            /* [pool_n] */
@@ -199,6 +202,7 @@ sdbus_status_t sdbus_domain_check(sdbus_t* bus, sdbus_domain_t dom,
                                   uint32_t need_state /* 0=任意 */);
 sdbus_status_t sdbus_nametab_build(sdbus_t* bus);
 sdbus_status_t sdbus_pool_init(sdbus_t* bus);   /* datalink.c：首次 freeze */
+sdbus_status_t sdbus_pool_drain(sdbus_t* bus);  /* freeze 前等全部 pin 归零 */
 sdbus_status_t sdbus_pool_reset(sdbus_t* bus);  /* re-freeze 复用池（§7a） */
 void           sdbus_pool_fini(sdbus_t* bus);
 

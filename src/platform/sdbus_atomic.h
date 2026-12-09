@@ -22,6 +22,7 @@
 #define SDBUS_ATOMIC_ACQ    memory_order_acquire
 #define SDBUS_ATOMIC_RLX    memory_order_relaxed
 #define SDBUS_ATOMIC_REL    memory_order_release
+#define SDBUS_ATOMIC_SC     memory_order_seq_cst
 #elif defined(__ATOMIC_RELAXED)
 #define SDBUS_ATOMIC_TYPE(type, name) \
     typedef type name __attribute__((__aligned__(sizeof(type))))
@@ -33,6 +34,7 @@
 #define SDBUS_ATOMIC_ACQ    __ATOMIC_ACQUIRE
 #define SDBUS_ATOMIC_RLX    __ATOMIC_RELAXED
 #define SDBUS_ATOMIC_REL    __ATOMIC_RELEASE
+#define SDBUS_ATOMIC_SC     __ATOMIC_SEQ_CST
 #else
 #error "SDBus requires C11 atomics or GNU __atomic builtins (GCC 4.7+)"
 #endif
@@ -51,6 +53,15 @@ static inline uint32_t sdbus_a_load_rlx32(sdbus_a_u32* a)
 
 static inline uint32_t sdbus_a_fetch_add_rlx32(sdbus_a_u32* a, uint32_t v)
 { return SDBUS_ATOMIC_ADD(a, v, SDBUS_ATOMIC_RLX); }
+
+/* 全序计数加（追加审计 P2）：Dekker 配对的读者侧。x86 上 lock xadd
+ * 本就是全屏障（与 rlx 版同一条指令，零成本）；ARM 上生成 ldaddal
+ * 或 stxr+dmb，与写者侧 SC fence 成对封住 store-buffering 窗口 ——
+ * 单向写者 fence 在弱序硬件上封不住（读者 inc 滞留本核写缓冲时
+ * 写者 drain 仍可读到过期 0）。仅 pin/lookup 入口冷计数用，
+ * 数据访问热路径不受影响 */
+static inline uint32_t sdbus_a_fetch_add_sc32(sdbus_a_u32* a, uint32_t v)
+{ return SDBUS_ATOMIC_ADD(a, v, SDBUS_ATOMIC_SC); }
 
 static inline uint32_t sdbus_a_fetch_sub_rel32(sdbus_a_u32* a, uint32_t v)
 { return SDBUS_ATOMIC_SUB(a, v, SDBUS_ATOMIC_REL); }
@@ -161,5 +172,6 @@ static inline uint64_t sdbus_a_fetch_add_rlx64(sdbus_a_u64* a, uint64_t v)
 #undef SDBUS_ATOMIC_ACQ
 #undef SDBUS_ATOMIC_RLX
 #undef SDBUS_ATOMIC_REL
+#undef SDBUS_ATOMIC_SC
 
 #endif /* SDBUS_ATOMIC_H */

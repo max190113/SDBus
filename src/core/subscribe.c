@@ -23,6 +23,13 @@ sdbus_status_t sdbus_sub_init(sdbus_t* bus, sdbus_sub_t* sub,
         return SDBUS_E_INVAL;
     if (mode == SDBUS_SUB_PERIODIC && every_n == 0) return SDBUS_E_INVAL;
 
+    /* 全量校验先于任何写入（追加审计 P1-3：原实现先 memset 再校验
+     * interest，非法值返回 E_INVAL 时已摧毁调用方既有的 sub 游标，
+     * 违反零副作用契约） */
+    if (interest)
+        for (size_t i = 0; i < bus->n_domains; i++)
+            if (interest[i] > 1) return SDBUS_E_INVAL;
+
     /* 清零后填：订阅绑定本代 RUN；游标不跨 re-freeze 使用（poll 时代数
      * 失配即 E_INVAL）
      * base/last_seq = 当前发布版本；**不隐式交付当前版本**——要初始
@@ -30,7 +37,6 @@ sdbus_status_t sdbus_sub_init(sdbus_t* bus, sdbus_sub_t* sub,
     memset(sub, 0, sizeof *sub);
     for (size_t i = 0; i < bus->n_domains; i++) {
         uint8_t v = interest ? interest[i] : 1;
-        if (v > 1) return SDBUS_E_INVAL;
         sub->interest[i] = v;
         if (v) sub->n_interest++;
     }

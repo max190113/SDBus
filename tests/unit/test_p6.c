@@ -433,6 +433,85 @@ int main(void)
         sdbus_plat_free(q2);
     }
 
+    /* ================= J. 审计回归（溢出/重装/跨拍快照） ================= */
+    {
+        /* J1: freeze_static 偏移回绕拒绝 */
+        static const sdbus_type_t jt[1] = { SDBUS_T_U32 };
+        sdbus_t* sb = mk_bus(3, SDBUS_TS_US);
+        CHECK(sb, "J1 create");
+        sdbus_layout_dom_t bad_wrap = {
+            .name = "w", .n_points = 1, .types = jt,
+            .value_off = SIZE_MAX - 2, .value_size = 4,
+            .ts_off = 0, .quality_off = 4,
+        };
+        sdbus_layout_t lay_wrap = { .n_domains = 1, .data_size = 64, .doms = &bad_wrap };
+        CHECK(sdbus_freeze_static(sb, &lay_wrap) == SDBUS_E_INVAL, "J1 wrap");
+
+        /* J2: freeze_static 重名预检零副作用（失败后可正常 freeze_static） */
+        sdbus_layout_dom_t dup_doms[2] = {
+            { .name = "d0", .n_points = 1, .types = jt,
+              .value_off = 0, .value_size = 4, .ts_off = 4, .quality_off = 8 },
+            { .name = "d0", .n_points = 1, .types = jt,
+              .value_off = 16, .value_size = 4, .ts_off = 20, .quality_off = 24 },
+        };
+        sdbus_layout_t lay_dup = { .n_domains = 2, .data_size = 32, .doms = dup_doms };
+        CHECK(sdbus_freeze_static(sb, &lay_dup) == SDBUS_E_INVAL, "J2 dup reject");
+
+        /* J3: 静态 re-freeze 域缩减作废旧句柄 */
+        sdbus_layout_dom_t two_doms[2] = {
+            { .name = "d0", .n_points = 1, .types = jt,
+              .value_off = 0, .value_size = 4, .ts_off = 4, .quality_off = 8 },
+            { .name = "d1", .n_points = 1, .types = jt,
+              .value_off = 16, .value_size = 4, .ts_off = 20, .quality_off = 24 },
+        };
+        sdbus_layout_t lay2 = { .n_domains = 2, .data_size = 32, .doms = two_doms };
+        CHECK(sdbus_freeze_static(sb, &lay2) == SDBUS_OK, "J3 freeze 2");
+        sdbus_domain_t old_d1 = sdbus_lookup_domain(sb, "d1");
+        CHECK(old_d1 != NULL, "J3 d1 exists");
+        CHECK(sdbus_deactivate(sb) == SDBUS_OK, "J3 deactivate");
+        sdbus_layout_t lay1 = { .n_domains = 1, .data_size = 16, .doms = two_doms };
+        CHECK(sdbus_freeze_static(sb, &lay1) == SDBUS_OK, "J3 shrink to 1");
+        sdbus_wr_ent_t jw = ent(0, SDBUS_T_U32, 42);
+        CHECK(sdbus_write_frame(sb, old_d1, &jw, 1) == SDBUS_E_INVAL,
+              "J3 stale handle rejected");
+        sdbus_destroy(sb);
+
+        /* J4: register_points 乘法溢出拒绝 */
+        sdbus_t* ob = mk_bus(3, SDBUS_TS_US);
+        sdbus_domain_desc_t odd = { .name = "ovf" };
+        sdbus_domain_t od = sdbus_register_domain(ob, &odd);
+        sdbus_point_desc_t op = { "p0", SDBUS_T_U32 };
+        CHECK(sdbus_register_points(ob, od, &op, SIZE_MAX / sizeof(sdbus_type_t) + 1)
+                  == SDBUS_E_INVAL, "J4 mul overflow");
+        sdbus_destroy(ob);
+
+        /* J5: 持旧快照跨 deactivate + 新增域 + freeze E_BUSY，旧快照带 meta 读安全，
+         * 未冻结新域被拒绝 */
+        sdbus_t* xb = mk_bus(3, SDBUS_TS_US);
+        sdbus_point_desc_t xpt[1] = { { "x0", SDBUS_T_U32 } };
+        sdbus_domain_t xd0 = reg_dom(xb, "x0", xpt, 1);
+        CHECK(sdbus_freeze(xb) == SDBUS_OK, "J5 freeze 1");
+        sdbus_wr_ent_t xw = ent(0, SDBUS_T_U32, 0x1234);
+        CHECK(sdbus_write_frame(xb, xd0, &xw, 1) == SDBUS_OK &&
+              sdbus_commit(xb) == SDBUS_OK, "J5 commit");
+        sdbus_snapshot_t* snap = sdbus_snapshot_ref(xb);
+        CHECK(snap != NULL, "J5 snap");
+        CHECK(sdbus_deactivate(xb) == SDBUS_OK, "J5 deactivate");
+        sdbus_domain_t xd1 = reg_dom(xb, "x1", xpt, 1);
+        CHECK(xd1 != NULL, "J5 add dom1");
+        CHECK(sdbus_freeze(xb) == SDBUS_E_BUSY, "J5 freeze busy");
+        uint32_t xv = 0;
+        sdbus_read_req_t xr = { .value_buf = &xv, .value_cap = sizeof xv };
+        sdbus_read_meta_t xm;
+        CHECK(sdbus_snapshot_read(snap, xd0, &xr, &xm) == SDBUS_OK &&
+              xv == 0x1234 && xm.last_dirty == 1, "J5 old dom meta ok");
+        CHECK(sdbus_snapshot_read(snap, xd1, &xr, &xm) == SDBUS_E_INVAL,
+              "J5 unfrozen dom rejected");
+        sdbus_snapshot_unref(snap);
+        CHECK(sdbus_freeze(xb) == SDBUS_OK, "J5 freeze after unref");
+        sdbus_destroy(xb);
+    }
+
     /* ================= 收尾 ================= */
     sdbus_deactivate(wb);
     sdbus_destroy(wb);

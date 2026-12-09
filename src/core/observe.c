@@ -78,7 +78,9 @@ void sdbus_get_stats(sdbus_t* bus, sdbus_stats_t* out)
     memset(out, 0, sizeof *out);
     if (!bus || bus->magic != SDBUS_BUS_MAGIC) return;
 
-    if (!bus->pool) return;         /* BUILD 态（未 freeze）：池未建 */
+    /* 先 acquire 查 state==RUN，与 freeze 末 release 建立可见性链，
+     * 避免首次 freeze 期间并发读 bus->pool 构成数据竞争 */
+    if (sdbus_a_load_acq32(&bus->state) != SDBUS_S_RUN) return;
 
     /* front 经 pin 协议读（§7.1 修复）：refcnt 挡住回收 + 与发布
      * release 链建立 happens-before，seq 读无竞争；计数器全
@@ -91,7 +93,11 @@ void sdbus_get_stats(sdbus_t* bus, sdbus_stats_t* out)
     out->commits   = sdbus_a_load_rlx64(&bus->n_commits);
     out->busy      = sdbus_a_load_rlx32(&bus->n_busy);
     out->retries   = sdbus_a_load_rlx32(&bus->n_retries);
-    sdbus_core_unpin(f);
+
+    /* 追加审计 P1-3：pool 数组扫描必须在 pin 保护圈内 —— 本线程
+     * 持有 f 的 pin 时，re-freeze 的 pool_drain 必等本 pin 归零
+     * 才可能 fini+重建 pool；unpin 后裸读 bus->pool[i] 会撞换池
+     * UAF（"任意线程"契约下可执行）。unpin 移到函数末尾 */
 
     /* pinned / pinned_gap（spec 02 §5.6 RocksDB 吸收）：注意
      * 「读到 refcnt>0 后持有者可能已 unpin、写者可能已把该 buffer
@@ -101,14 +107,17 @@ void sdbus_get_stats(sdbus_t* bus, sdbus_stats_t* out)
     int have_pin = 0; uint64_t min_pin = 0;
     for (uint32_t i = 0; i < bus->pool_n_cfg; i++) {
         sdbuf_t* p = bus->pool[i];
-        if (sdbus_a_load_acq32(&p->refcnt) > 0) {
+        uint32_t rc = sdbus_a_load_acq32(&p->refcnt);
+        if (p == f && rc > 0) rc--;    /* 扣除 get_stats 自身的临时 pin */
+        if (rc > 0) {
             out->pinned++;
             uint64_t s = sdbus_a_load_rlx64(&p->seq);
             if (!have_pin || s < min_pin)
                 { min_pin = s; have_pin = 1; }
         }
     }
-    if (have_pin) out->pinned_gap = out->front_seq - min_pin;
+    if (have_pin && out->front_seq > min_pin)
+        out->pinned_gap = out->front_seq - min_pin;
 
     /* free：与 commit 候选判定同式（排除 front/back，§5.4 两排除）。
      * back 与并发 commit 的切换竞争 → 原子读（§7.1） */
@@ -119,6 +128,7 @@ void sdbus_get_stats(sdbus_t* bus, sdbus_stats_t* out)
             sdbus_a_load_acq32(&p->refcnt) == 0)
             out->free++;
     }
+    sdbus_core_unpin(f);   /* 保护圈出口：pool 扫描全部完成后才释放 */
 }
 
 /* iceoryx chunk-header 式分层自校验（spec 02 §5.6 吸收）：
