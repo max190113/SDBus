@@ -167,7 +167,10 @@ static void ent_write(sdbus_t* bus, sdbus_domain_t dom,
     uint8_t* base =
         ((sdbuf_t*)sdbus_a_load_rlx_ptr(&bus->back))->data;
     memcpy(base + off, &e->val, sz);        /* union 首址取 sz 字节 */
-    *(uint32_t*)(base + dom->region.ts_off + 4u * e->index)      = e->ts;
+    /* ts 填充经 memcpy（严格别名，同 dseq 助手；4 字节常量折叠为 */
+    /* 单条 32 位访存） */
+    memcpy(base + dom->region.ts_off + 4u * e->index, &e->ts,
+           sizeof e->ts);
     *(uint8_t* )(base + dom->region.quality_off + 1u * e->index) = e->quality;
 }
 
@@ -251,8 +254,9 @@ sdbus_status_t sdbus_write_packed(sdbus_t* bus, sdbus_domain_t dom,
 
     uint8_t* base = b->data;
     memcpy(base + off, vals, sz * (size_t)count);
-    uint32_t* tsq = (uint32_t*)(base + dom->region.ts_off + 4u * start);
-    for (uint32_t p = 0; p < count; p++) tsq[p] = ts;
+    /* ts 填充：经 memcpy（严格别名，4 字节常量折叠为零开销） */
+    for (uint32_t p = 0; p < count; p++)
+        memcpy(base + dom->region.ts_off + 4u * (start + p), &ts, sizeof ts);
     memset(base + dom->region.quality_off + start, quality, count);
 
     B->last_dirty[dom->id] = B->seq_gen + 1;    /* 待发布序号 */
@@ -275,8 +279,9 @@ sdbus_status_t sdbus_replace_packed(sdbus_t* bus, sdbus_domain_t dom,
         ((sdbuf_t*)sdbus_a_load_rlx_ptr(&bus->back))->data;
     memcpy(base + dom->region.value_off, vals, dom->region.value_size);
 
-    uint32_t* tsq = (uint32_t*)(base + dom->region.ts_off);
-    for (uint32_t p = 0; p < dom->n_points; p++) tsq[p] = ts;
+    /* ts 填充：经 memcpy（严格别名，同上） */
+    for (uint32_t p = 0; p < dom->n_points; p++)
+        memcpy(base + dom->region.ts_off + 4u * p, &ts, sizeof ts);
     memset(base + dom->region.quality_off, quality, dom->n_points);
 
     bus->last_dirty[dom->id] = bus->seq_gen + 1;
