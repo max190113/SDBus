@@ -33,11 +33,12 @@ sdbus_status_t sdbus_sub_init(sdbus_t* bus, sdbus_sub_t* sub,
     /* 清零后填：订阅绑定这个唯一 RUN 生命周期。
      * base/last_seq = 当前发布版本；**不隐式交付当前版本**——要初始
      * 全量的调用方在建游标时读同一基准（spec 05 §3 counterpart） */
-    memset(sub, 0, sizeof *sub);
+    sdbus_sub_t initialized;
+    memset(&initialized, 0, sizeof initialized);
     for (size_t i = 0; i < bus->n_domains; i++) {
         uint8_t v = interest ? interest[i] : 1;
-        sub->interest[i] = v;
-        if (v) sub->n_interest++;
+        initialized.interest[i] = v;
+        if (v) initialized.n_interest++;
     }
 
     /* 基准版本经 pin 协议读：refcnt 挡住回收 + 与发布 release 链建立
@@ -46,13 +47,14 @@ sdbus_status_t sdbus_sub_init(sdbus_t* bus, sdbus_sub_t* sub,
     sdbuf_t* f = sdbus_core_pin(bus, &retries);
     if (!f) return SDBUS_E_NOTRUN;
     uint64_t s0 = sdbus_a_load_rlx64(&f->seq);
-    sub->base_seq  = s0;
-    sub->last_seq  = s0;
+    initialized.base_seq  = s0;
+    initialized.last_seq  = s0;
     sdbus_core_unpin(f);
-    sub->mode      = (uint8_t)mode;
-    sub->every_n   = every_n;
-    sub->owner_bus = bus;
-    sub->magic     = SDBUS_SUB_MAGIC;
+    initialized.mode      = (uint8_t)mode;
+    initialized.every_n   = every_n;
+    initialized.owner_bus = bus;
+    initialized.magic     = SDBUS_SUB_MAGIC;
+    *sub = initialized;
     return SDBUS_OK;
 }
 

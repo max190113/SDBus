@@ -141,16 +141,16 @@ write_frame(dom, ents, n):                        # 写当前 back
 commit():
   1. 补拷缺口：扫描全部域，凡 last_dirty[id] > back->valid_thru
      且 dirty[id]==0 的域 → 从 front 补拷进 back（防隔拍更新回退）
-  2. 选候选 back：扫描 pool，取 refcnt==0（acquire 读）且
+  2. 选候选 back：扫描 pool，取 refcnt==0（seq_cst 读）且
      ≠ 当前 back 且 ≠ 当前 front 者
      无 → SDBUS_E_BUSY（fail-fast，宿主决定重试策略）
-     两条排除与 acquire 均不可省，论证见 §5.4。
+     两条排除与 seq_cst 均不可省，论证见 §5.4。
      【实现顺序偏离备注】：候选确定先于发布。若按"先发布后扫描"，
      可能出现数据已发布却向调用方返回 E_BUSY 的语义裂缝；
      先扫描保证 commit 要么整体成功、要么零副作用返回 E_BUSY。
   3. back->seq = ++seq_gen; valid_thru = seq; commit_ts = now
   4. atomic_store(&back->epoch, epoch+1, release)   # 见 5.4 论证
-  5. old_front = atomic_exchange(&front, back, release)
+  5. atomic_store(&front, back, seq_cst)
      back = 候选（步骤 2 已确定）
   6. 清本拍 dirty[] 标志
 
@@ -172,12 +172,12 @@ freeze 初始化约定（正确性必需）：freeze 时全部池 buffer 整体�
 ```
 pin():
 retry:
-  b = atomic_load(&front, acquire)      # ★ acquire 不可省：见 §5.4 注
+  b = atomic_load(&front, seq_cst)
   e = atomic_load(&b->epoch, relaxed)   # relaxed 安全依赖上一行的 acquire
-  atomic_fetch_add(&b->refcnt, 1, relaxed)
+  atomic_fetch_add(&b->refcnt, 1, seq_cst)
   /* 三重校验 */
   if (atomic_load(&b->epoch, acquire) != e)  { unpin; goto retry; }
-  if (atomic_load(&front,  acquire) != b)    { unpin; goto retry; }
+  if (atomic_load(&front, seq_cst) != b)     { unpin; goto retry; }
   if (atomic_load(&state,  acquire) != RUN)  { unpin; return NULL; }
   return b                       # 已 pin，数据保证在 unpin 前不被回收
 
@@ -185,8 +185,8 @@ unpin(b): atomic_fetch_sub(&b->refcnt, 1, release)
 ```
 
 **为何第一步 epoch 可用 relaxed**：b 的 epoch 自增发生在「发布 b」的
-release exchange 之前（commit 步骤 3→4 顺序）；读者前一行 acquire 读到
-front==b 即与该 release 建立同步，测序其后的 epoch 读必然看到自增后的
+seq_cst store 之前（commit 步骤 3→4 顺序）；读者前一行 seq_cst 读到
+front==b 即与该 store 建立同步，测序其后的 epoch 读必然看到自增后的
 值，不会读到过期值。**前提不可破坏**：front 的 acquire 与「epoch 自增
 先于 exchange」这两点 jointly 保证，任何一处被"优化"都会翻车。
 
@@ -202,28 +202,31 @@ unpin 到 0 后，下一次 commit 的池扫描自然取回。读路径零写共
 前提是 refcnt==0、≠ back 且 ≠ front。读者通过校验后持有 refcnt≥1 →
 候选扫描永远跳过它 → 改写不可能发生。
 
-**为何候选必须排除 front（TSan 实测踩中）**：读者存在「验证 front 有效 →
-refcnt++」的窗口，此刻它已合法开始读但尚未计数；若写者仅按 refcnt==0
-判定，就可能把**当前 front** 选作新 back 并覆写其数据区 —— 真实数据竞争。
-front 是唯一可能被新 pin 的 buffer，排除它即封住该窗口（epoch 双重校验
-只负责 buffer 再次成为 front 时的 ABA）。
+**为何候选必须排除当前 front**：扫描到零之后，读者仍可成功 pin
+尚未撤下的 front。若允许回收当前 front，写者可在未再次检查引用计数的
+情况下覆写该读者已持有的缓冲。
 
-**为何候选的 refcnt 读必须 acquire**：读到 0 需与最后一个读者的 release
-递减建立 happens-before，否则「读者的数据读」与「写者随后的数据写」之间
-没有同步边 —— C11 模型下这就是数据竞争（relaxed 读在此不成立）。
+**为何 pin 与回收必须共用 seq_cst 顺序**：只用 acquire/release 时可能出现
+store-buffering 结果：读者增加 refcnt 后仍验证到旧 front，写者发布新 front
+后仍读到旧的 refcnt=0。现在 front 的 pin 读取/发布、refcnt 增加/候选扫描
+都进入同一个 C11 seq_cst 全序。若读者验证仍看到旧 front，其验证及前面的
+refcnt 增加必排在发布之前；写者随后扫描就不能把该 buffer 当作无人 pin。
+若写者扫描先于增加，则后续验证不会读到已撤下的那次发布；若同一地址
+再次发布，验证的 acquire 语义会同步该次发布之前完成的写入。最后一个
+读者的 release 减计数仍与回收侧 acquire/seq_cst 读同步，保证之前的数据读
+先于复用写入。
 
 **为何双重校验必要**：
 - `front!=b` 校验承载主要安全性——若读者在 t0 读到 front==b 后 commit
-  发生，b 被换下并可能改写；校验时 front 已 ≠ b → 重试。校验是 acquire
-  load，与 commit 步骤 3 的 release exchange 建立 happens-before。
+  发生，b 被换下并可能改写；校验时 front 已 ≠ b → 重试。该校验与回收顺序
+  使用 seq_cst，排除 stale-validation/stale-refcnt 的双重观察。
 - `epoch` 校验杀 ABA——池小、指针会复用（front: b→c→b），仅比指针会
   误判；b 每次发布 epoch+1，两周期内 epoch 必变 → 重试。
 - epoch 在发布前（步骤 2，先于步骤 3）自增，保证读者在步骤 3 可见新
   front 之前，任何路径读到的 epoch 都已是新值。
 
-内存序总结：跨线程共享仅 3 个字（front / refcnt / epoch）；
-规律 = 指针读 acquire、epoch 读 acquire、refcnt 加 relaxed 减 release、
-发布点 release。
+内存序总结：front 的 pin 读、发布及 refcnt 加/候选扫描使用 seq_cst；
+epoch 仍按发布前递增、发布 release 的顺序校验，refcnt 减仍为 release。
 
 **epoch u32 回绕无害论证**：ABA 防护只需在**单次 pin 尝试窗口**
 （两次校验 + 取数，µs 级）内区分同一 buffer 的两次发布。回绕造成

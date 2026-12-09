@@ -163,7 +163,11 @@ sdbus_status_t sdbus_validate(sdbus_t* bus)
             bus->names.n_used != (uint32_t)bus->n_domains)
             return SDBUS_E_INVAL;
         if (!bus->pool) return SDBUS_E_INVAL;
-        if (bus->pool_total != SDBUF_TOTAL(bus)) return SDBUS_E_INVAL;
+        size_t expected_total;
+        if (!sdbuf_total_size(bus->data_size, bus->n_domains,
+                              &expected_total) ||
+            bus->pool_total != expected_total)
+            return SDBUS_E_INVAL;
 
         sdbuf_t* f = (sdbuf_t*)sdbus_a_load_acq_ptr(&bus->front);
         if (!f) return SDBUS_E_INVAL;
@@ -210,7 +214,7 @@ void sdbus_dump(sdbus_t* bus, FILE* fp)
                 (unsigned)sdbus_a_load_acq32(&p->refcnt),
                 (unsigned)sdbus_a_load_rlx32(&p->epoch),
                 (unsigned long long)sdbus_a_load_rlx64(&p->seq),
-                (unsigned long long)p->valid_thru);
+                (unsigned long long)sdbus_a_load_rlx64(&p->valid_thru));
         }
 
     for (size_t i = 0; i < bus->n_domains; i++) {

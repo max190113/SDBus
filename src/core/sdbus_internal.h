@@ -53,14 +53,14 @@ typedef struct {
 #define SDBUS_BUF_MAGIC UINT32_C(0x53444246)  /* 'SDBF' */
 typedef struct {
     uint32_t     magic;
-    sdbus_a_u32  refcnt;      /* 读者 pin 计数：加 relaxed / 减 release */
+    sdbus_a_u32  refcnt;      /* 读者 pin 计数：加 seq_cst / 减 release */
     sdbus_a_u32  epoch;       /* 每次发布 +1，杀 ABA；发布 release */
     sdbus_a_u64  seq;         /* 提交序号，单调。写者 rlx 定稿；get_stats
                                  诊断读非 front 的 pinned buffer —— "读到
                                  refcnt>0 后 pin 可能过期、buffer 被回收
                                  复写" 的 TOCTOU 窗口，故升格共享原子 */
     uint64_t     commit_ts;   /* ts_unit 粒度 */
-    uint64_t     valid_thru;  /* 数据截至的提交序号（lazy 簿记，§5.1） */
+    sdbus_a_u64  valid_thru;  /* 数据截至的提交序号（lazy 簿记，§5.1） */
     uint8_t      data[];      /* 全域区段连续（布局见 sdbus_region_t）
                                  尾部附加 uint64_t dseq[] 与 last_update_ts[]
                                  （按域版本化新鲜度） */
@@ -76,6 +76,8 @@ typedef char sdbuf_data_alignment_check[offsetof(sdbuf_t, data) % 8u == 0 ? 1 : 
  * 表现为 SIGBUS 而非变慢）；glibc malloc 在 32 位恰给 8 只是巧合，
  * 换 newlib/自研池（最小对齐 4）即翻车 —— 这正是 spec 03 MCU 目标场。 */
 #define SDBUS_ALIGN_U64 8u
+typedef struct { char c; uint32_t value; } sdbus_u32_align_t;
+#define SDBUS_ALIGN_U32 offsetof(sdbus_u32_align_t, value)
 
 /* 读与订阅共用的 pin/copy 路径。 */
 sdbuf_t* sdbus_core_pin(sdbus_t* bus, uint32_t* retries);
@@ -94,9 +96,17 @@ sdbus_status_t sdbus_core_copy_out(const sdbus_t* bus,
  * 代价。禁止再引入 uint64_t* 直指 data 区的写法。 */
 #define SDBUF_META_OFF(data_size) \
     (((data_size) + 7u) & ~(size_t)7u)
-#define SDBUF_TOTAL(bus) \
-    (sizeof(sdbuf_t) + SDBUF_META_OFF((bus)->data_size) + \
-     2u * sizeof(uint64_t) * (bus)->n_domains)
+static inline int sdbuf_total_size(size_t data_size, size_t n_domains,
+                                   size_t* total)
+{
+    if (data_size > SIZE_MAX - 7u) return 0;
+    size_t meta_off = SDBUF_META_OFF(data_size);
+    if (meta_off > SIZE_MAX - sizeof(sdbuf_t)) return 0;
+    size_t base = sizeof(sdbuf_t) + meta_off;
+    if (n_domains > (SIZE_MAX - base) / (2u * sizeof(uint64_t))) return 0;
+    *total = base + 2u * sizeof(uint64_t) * n_domains;
+    return 1;
+}
 
 static inline uint64_t sdbuf_dseq_get(const sdbuf_t* b, size_t data_size,
                                       size_t dom_id)

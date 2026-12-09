@@ -22,6 +22,10 @@
 /* ---- 池初始化（freeze 挂点调用） ---- */
 sdbus_status_t sdbus_pool_init(sdbus_t* bus)
 {
+    size_t total;
+    if (!sdbuf_total_size(bus->data_size, bus->n_domains, &total))
+        return SDBUS_E_INVAL;
+
     /* 下界 3 = front + back + 至少一个回收槽：候选 back 必须同时排除
      * front 与 back（见 commit 注释），池小于 3 则永远无可提交候选 */
     if (bus->pool_n_cfg < 3) return SDBUS_E_INVAL;
@@ -36,8 +40,7 @@ sdbus_status_t sdbus_pool_init(sdbus_t* bus)
          * 尾部含按域版本序号与最后更新时间（版本化新鲜度）。
          * 半途 OOM → 立即回滚整池（§1.2）：失败保持零副作用
          * （pool=NULL），freeze 重试/deactivate/destroy 均安全 */
-        sdbuf_t* b = (sdbuf_t*)sdbus_plat_alloc(SDBUF_TOTAL(bus),
-                                                 SDBUS_ALIGN_U64);
+        sdbuf_t* b = (sdbuf_t*)sdbus_plat_alloc(total, SDBUS_ALIGN_U64);
         if (!b) { sdbus_pool_fini(bus); return SDBUS_E_INVAL; }
         /* 移植期自检：port 分配器违反对齐契约时在启动点 fail-fast
          *（api-review P1-2），而不是 ARMv7 ldrexd 路径上偶发 SIGBUS */
@@ -48,15 +51,16 @@ sdbus_status_t sdbus_pool_init(sdbus_t* bus)
         }
         /* F1 初始化约定：全池清零 + valid_thru=0 + last_dirty 全 0
          * 三者一致 → 从未写过的域发布全零（合法快照），绝不发布残渣 */
-        memset(b, 0, SDBUF_TOTAL(bus));
+        memset(b, 0, total);
         b->magic = SDBUS_BUF_MAGIC;
         sdbus_a_init32(&b->refcnt, 0);
         sdbus_a_init32(&b->epoch, 0);
         sdbus_a_store_rlx64(&b->seq, 0); /* init 走 port 层（MCU 无 64bit
                                             原子指令，见 sdbus_atomic.h） */
+        sdbus_a_store_rlx64(&b->valid_thru, 0);
         bus->pool[i] = b;
     }
-    bus->pool_total     = SDBUF_TOTAL(bus);
+    bus->pool_total     = total;
     bus->seq_gen = 0;
     memset(bus->last_dirty, 0, sizeof bus->last_dirty);
     memset(bus->dirty, 0, sizeof bus->dirty);
@@ -64,7 +68,7 @@ sdbus_status_t sdbus_pool_init(sdbus_t* bus)
     /* spec 04 §3.3 固化①：发布 seq=0 全零初始版本（epoch=1），
      * RUN 态首次 read 无需先经过 commit */
     sdbus_a_store_rlx32(&bus->pool[0]->epoch, 1);
-    sdbus_a_store_rel_ptr(&bus->front, bus->pool[0]);
+    sdbus_a_store_sc_ptr(&bus->front, bus->pool[0]);
     sdbus_a_store_rlx_ptr(&bus->back, bus->pool[1]);
     return SDBUS_OK;
 }
@@ -144,7 +148,8 @@ sdbus_status_t sdbus_write_frame(sdbus_t* bus, sdbus_domain_t dom,
      * 直接叠加即可。判据与 commit 的 gap-copy 一致
      * （last_dirty > valid_thru 且 dirty 区分"pending 已发布"与
      * "pending 在本 staging"两态）。 */
-    if (B->last_dirty[dom->id] > b->valid_thru && !B->dirty[dom->id]) {
+    if (B->last_dirty[dom->id] >
+            sdbus_a_load_rlx64(&b->valid_thru) && !B->dirty[dom->id]) {
         sdbuf_t* f = (sdbuf_t*)sdbus_a_load_rlx_ptr(&B->front);
         memcpy(b->data + dom->region.value_off,
                f->data + dom->region.value_off,
@@ -189,7 +194,8 @@ sdbus_status_t sdbus_write_packed(sdbus_t* bus, sdbus_domain_t dom,
     sdbus_t* B = bus;
     sdbuf_t* b = (sdbuf_t*)sdbus_a_load_rlx_ptr(&B->back);
     /* 部分覆盖 → 先还原底版（判据同 write_frame 的 lazy 还原） */
-    if (B->last_dirty[dom->id] > b->valid_thru && !B->dirty[dom->id]) {
+    if (B->last_dirty[dom->id] >
+            sdbus_a_load_rlx64(&b->valid_thru) && !B->dirty[dom->id]) {
         sdbuf_t* f = (sdbuf_t*)sdbus_a_load_rlx_ptr(&B->front);
         memcpy(b->data + dom->region.value_off,
                f->data + dom->region.value_off,
@@ -258,27 +264,22 @@ sdbus_status_t sdbus_commit(sdbus_t* bus)
      * 任意线程观测 —— §7.1） */
     sdbuf_t* f    = (sdbuf_t*)sdbus_a_load_rlx_ptr(&bus->front);
     sdbuf_t* back = (sdbuf_t*)sdbus_a_load_rlx_ptr(&bus->back);
+    uint64_t valid_thru = sdbus_a_load_rlx64(&back->valid_thru);
     for (size_t i = 0; i < bus->n_domains; i++) {
-        if (bus->last_dirty[i] > back->valid_thru && !bus->dirty[i])
+        if (bus->last_dirty[i] > valid_thru && !bus->dirty[i])
             memcpy(back->data + bus->domains[i].region.value_off,
                    f->data + bus->domains[i].region.value_off,
                    REGION_BYTES(&bus->domains[i]));
     }
 
-    /* 候选 back 先于发布确定（见文件头注释：E_BUSY 零副作用）。
-     * 必须同时排除 front 与 back：读者 pin 的窗口是"验证 front 有效 →
-     * refcnt++"，此时它已合法开始读但尚未计数；若只按 refcnt==0 判定，
-     * 写者可能把当前 front 选作新 back 并覆写其数据区（真实数据竞争）。
-     * front 是唯一可能被新 pin 的 buffer，排除它即封住该窗口；
-     * epoch 双重校验只负责 buffer 再次成为 front 时的 ABA。
-     * refcnt 必须 acquire 读：读到 0 要与最后一个读者的 release 递减
-     * 建立 happens-before，否则"读者的数据读"与"写者随后的数据写"
-     * 之间没有同步边（C11 模型下即数据竞争，TSan 会如实报告）。 */
+    /* 排除当前 front/back，只回收已经撤下的版本。撤下的 SC 发布
+     * 先于此处 SC 扫描，与读者的 SC 加计数及复核组成 §5.4 的顺序。
+     * 扫描的 acquire 语义也同步最后一个读者的 release unpin。 */
     sdbuf_t* cand = NULL;
     for (uint32_t i = 0; i < bus->pool_n_cfg; i++) {
         sdbuf_t* p = bus->pool[i];
         if (p != back && p != f &&
-            sdbus_a_load_acq32(&p->refcnt) == 0)
+            sdbus_a_load_sc32(&p->refcnt) == 0)
             { cand = p; break; }
     }
     if (!cand) { sdbus_a_fetch_add_rlx32(&bus->n_busy, 1);   /* 任意线程观测 */
@@ -291,7 +292,7 @@ sdbus_status_t sdbus_commit(sdbus_t* bus)
     sdbuf_t* pub = back;
     uint64_t s = ++bus->seq_gen;
     sdbus_a_store_rlx64(&pub->seq, s);   /* 共享原子（get_stats 诊断读），rlx */
-    pub->valid_thru = s;
+    sdbus_a_store_rlx64(&pub->valid_thru, s);
     pub->commit_ts  = sdbus_now(bus);    /* 同源同粒度，时间源唯一化 */
     {
         for (size_t i = 0; i < bus->n_domains; i++) {
@@ -305,7 +306,7 @@ sdbus_status_t sdbus_commit(sdbus_t* bus)
 
     /* 3/4. 发布（epoch 先于 front，顺序不可换——§5.4 双重校验前提） */
     sdbus_a_store_rel32(&pub->epoch, sdbus_a_load_rlx32(&pub->epoch) + 1);
-    sdbus_a_store_rel_ptr(&bus->front, pub);   /* 单写者 store 即 exchange */
+    sdbus_a_store_sc_ptr(&bus->front, pub);    /* pin/reclaim SC 顺序边 */
     sdbus_a_store_rlx_ptr(&bus->back, cand);
 
     /* 6. 清本拍 dirty */

@@ -93,6 +93,21 @@ static void* sub_thr(void* p)
     return NULL;
 }
 
+static void* dump_thr(void* p)
+{
+    (void)p;
+    FILE* fp = tmpfile();
+    CHECK(fp != NULL, "tmpfile for concurrent dump");
+    if (!fp) return NULL;
+
+    while (!atomic_load(&g_done)) {
+        rewind(fp);
+        sdbus_dump(g_bus, fp);
+    }
+    fclose(fp);
+    return NULL;
+}
+
 int main(void)
 {
     g_bus = sdbus_create(&(sdbus_config_t){ .pool_n = 4 });
@@ -104,15 +119,17 @@ int main(void)
           "register_points");
     CHECK(sdbus_freeze(g_bus) == SDBUS_OK, "freeze");
 
-    pthread_t w, s1, s2, s3;
+    pthread_t w, s1, s2, s3, s4;
     pthread_create(&w,  NULL, writer,     NULL);
     pthread_create(&s1, NULL, stats_thr,  NULL);
     pthread_create(&s2, NULL, stats_thr,  NULL);
     pthread_create(&s3, NULL, sub_thr,    NULL);
+    pthread_create(&s4, NULL, dump_thr,   NULL);
     pthread_join(w, NULL);
     pthread_join(s1, NULL);
     pthread_join(s2, NULL);
     pthread_join(s3, NULL);
+    pthread_join(s4, NULL);
 
     /* 收尾 oracle：单写者已停 → 统计与数据终态唯一确定 */
     sdbus_stats_t st;

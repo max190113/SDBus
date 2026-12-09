@@ -1,8 +1,7 @@
 /* SDBus — 原子操作窄接口（spec 03 O1 port 位）
  *
  * 操作集按 spec 02 §5.4 的内存序规律收窄：
- *   指针读 acquire / epoch 读 acquire / refcnt 加 seq_cst 减 release /
- *   发布点 release。
+ *   front 的 pin 读与发布、refcnt 增加与回收扫描用 seq_cst。
  *
  * 默认使用 C11 stdatomic；GNU99 使用 __atomic，内存序不变。 */
 #ifndef SDBUS_ATOMIC_H
@@ -54,10 +53,14 @@ static inline uint32_t sdbus_a_load_rlx32(sdbus_a_u32* a)
 static inline uint32_t sdbus_a_fetch_add_rlx32(sdbus_a_u32* a, uint32_t v)
 { return SDBUS_ATOMIC_ADD(a, v, SDBUS_ATOMIC_RLX); }
 
-/* Pin increments use sequential consistency to pair with commit's refcnt scan
- * on weakly ordered targets; the lifetime path no longer drains pins. */
+/* Pin/reclamation use sequential consistency together with the front pointer
+ * operations. This closes the store-buffering window between pin validation
+ * and a writer selecting a retired buffer for reuse. */
 static inline uint32_t sdbus_a_fetch_add_sc32(sdbus_a_u32* a, uint32_t v)
 { return SDBUS_ATOMIC_ADD(a, v, SDBUS_ATOMIC_SC); }
+
+static inline uint32_t sdbus_a_load_sc32(sdbus_a_u32* a)
+{ return SDBUS_ATOMIC_LOAD(a, SDBUS_ATOMIC_SC); }
 
 static inline uint32_t sdbus_a_fetch_sub_rel32(sdbus_a_u32* a, uint32_t v)
 { return SDBUS_ATOMIC_SUB(a, v, SDBUS_ATOMIC_REL); }
@@ -68,16 +71,18 @@ static inline void sdbus_a_store_rel32(sdbus_a_u32* a, uint32_t v)
 static inline void sdbus_a_store_rlx32(sdbus_a_u32* a, uint32_t v)
 { SDBUS_ATOMIC_STORE(a, v, SDBUS_ATOMIC_RLX); }
 
-/* 指针：front 读 acquire（pin 双校验）/ 发布 release（commit）/
- * 写线程惰性拷贝读 relaxed（与 commit 串行，仅取数据源） */
+/* 写线程惰性拷贝读 relaxed（与 commit 串行，仅取数据源）。 */
 static inline void* sdbus_a_load_rlx_ptr(sdbus_a_ptr* a)
 { return SDBUS_ATOMIC_LOAD(a, SDBUS_ATOMIC_RLX); }
 
 static inline void* sdbus_a_load_acq_ptr(sdbus_a_ptr* a)
 { return SDBUS_ATOMIC_LOAD(a, SDBUS_ATOMIC_ACQ); }
 
-static inline void sdbus_a_store_rel_ptr(sdbus_a_ptr* a, void* v)
-{ SDBUS_ATOMIC_STORE(a, v, SDBUS_ATOMIC_REL); }
+static inline void* sdbus_a_load_sc_ptr(sdbus_a_ptr* a)
+{ return SDBUS_ATOMIC_LOAD(a, SDBUS_ATOMIC_SC); }
+
+static inline void sdbus_a_store_sc_ptr(sdbus_a_ptr* a, void* v)
+{ SDBUS_ATOMIC_STORE(a, v, SDBUS_ATOMIC_SC); }
 
 static inline void sdbus_a_store_rlx_ptr(sdbus_a_ptr* a, void* v)
 { SDBUS_ATOMIC_STORE(a, v, SDBUS_ATOMIC_RLX); }

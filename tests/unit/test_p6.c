@@ -209,7 +209,17 @@ int main(void)
         CHECK(sdbus_freeze_static(sb, &lv) == SDBUS_E_INVAL, "E vsz mis");
         lk = lay_ok; lk.ts_off = 2;                            /* ts < value 尾 */
         CHECK(sdbus_freeze_static(sb, &lv) == SDBUS_E_INVAL, "E order");
+        lk = lay_ok; lk.ts_off = 5; lk.quality_off = 13;
+        lv.data_size = 16;
+        CHECK(sdbus_freeze_static(sb, &lv) == SDBUS_E_INVAL,
+              "E unaligned timestamp offset");
+        lv = lay_v;
+        lv.data_size = SIZE_MAX;
+        CHECK(sdbus_freeze_static(sb, &lv) == SDBUS_E_INVAL,
+              "E buffer allocation size overflow");
+        lv = lay_v;
         lk = lay_ok; lk.value_off = 8;                         /* 越过 data_size 尾 */
+        lv.doms = &lk;
         CHECK(sdbus_freeze_static(sb, &lv) == SDBUS_E_INVAL, "E over");
         lv = lay_v; lv.data_size = 4;                          /* quality 越界 */
         CHECK(sdbus_freeze_static(sb, &lv) == SDBUS_E_INVAL, "E tail");

@@ -191,6 +191,9 @@ sdbus_status_t sdbus_freeze(sdbus_t* bus)
             return SDBUS_E_INVAL;
 
     if ((rc = compute_layout(bus))) return rc;
+    size_t total;
+    if (!sdbuf_total_size(bus->data_size, bus->n_domains, &total))
+        return SDBUS_E_INVAL;
     if ((rc = sdbus_nametab_build(bus))) return rc;
 
     if ((rc = sdbus_pool_init(bus))) return rc;
@@ -216,6 +219,9 @@ sdbus_status_t sdbus_freeze_static(sdbus_t* bus, const sdbus_layout_t* lay)
                                               /* 动态注册过：静态/动态不混用 */
     if (!lay || !lay->doms || lay->n_domains == 0 ||
         lay->n_domains > SDBUS_MAX_DOMAINS) return SDBUS_E_INVAL;
+    size_t total;
+    if (!sdbuf_total_size(lay->data_size, lay->n_domains, &total))
+        return SDBUS_E_INVAL;
 
     /* 区间按序排列 → 相邻不交即全域不交，免 O(n²) 两两检测；
      * prev_end = 前域 [value_off, quality_off+n_points) 尾部 */
@@ -245,6 +251,7 @@ sdbus_status_t sdbus_freeze_static(sdbus_t* bus, const sdbus_layout_t* lay)
         if (L->value_off < prev_end ||
             L->value_size > SIZE_MAX - L->value_off ||
             L->ts_off < L->value_off + L->value_size ||
+            L->ts_off % SDBUS_ALIGN_U32 != 0 ||
             ts_bytes > SIZE_MAX - L->ts_off ||
             L->quality_off < L->ts_off + ts_bytes ||
             np > SIZE_MAX - L->quality_off)

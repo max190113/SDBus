@@ -458,6 +458,7 @@ static void t_slow_borrow(void)
 /* deactivate 终止实例生命周期；订阅不能让实例重新进入 RUN。 */
 static void t_generation(sdbus_t* b, sdbus_sub_t* old)
 {
+    sdbus_sub_t saved = *old;
     CHECK(sdbus_deactivate(b) == SDBUS_OK, "deactivate");
     sdbus_poll_meta_t mt;
     CHECK(sdbus_poll_copy(b, old, NULL, 0, &mt) == SDBUS_E_NOTRUN,
@@ -467,6 +468,8 @@ static void t_generation(sdbus_t* b, sdbus_sub_t* old)
           "poll view after deactivate E_NOTRUN");
     CHECK(sdbus_sub_init(b, old, NULL, SDBUS_SUB_UPDATES, 0) == SDBUS_E_NOTRUN,
           "cannot initialize sub after deactivate");
+    CHECK(memcmp(old, &saved, sizeof saved) == 0,
+          "failed sub_init preserves cursor");
 }
 
 int main(void)

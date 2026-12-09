@@ -11,7 +11,7 @@ sdbuf_t* sdbus_core_pin(sdbus_t* bus, uint32_t* retries)
 {
     if (sdbus_a_load_acq32(&bus->state) != SDBUS_S_RUN) return NULL;
     for (;;) {
-        sdbuf_t* b = (sdbuf_t*)sdbus_a_load_acq_ptr(&bus->front);
+        sdbuf_t* b = (sdbuf_t*)sdbus_a_load_sc_ptr(&bus->front);
         uint32_t e = sdbus_a_load_rlx32(&b->epoch);
         sdbus_a_fetch_add_sc32(&b->refcnt, 1);
         /* 双重校验：front 承载主安全，epoch 杀 ABA（§5.2） */
@@ -21,7 +21,7 @@ sdbuf_t* sdbus_core_pin(sdbus_t* bus, uint32_t* retries)
             sdbus_a_fetch_add_rlx32(&bus->n_retries, 1);
             continue;
         }
-        if ((sdbuf_t*)sdbus_a_load_acq_ptr(&bus->front) != b) {
+        if ((sdbuf_t*)sdbus_a_load_sc_ptr(&bus->front) != b) {
             sdbus_a_fetch_sub_rel32(&b->refcnt, 1);
             (*retries)++;
             sdbus_a_fetch_add_rlx32(&bus->n_retries, 1);
