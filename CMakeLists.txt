@@ -204,6 +204,13 @@ elseif (NOT SDBUS_CFG_STATIC_SCHEMA)
     add_executable(sdbus_example examples/simple/simple.c)
     target_link_libraries(sdbus_example PRIVATE sdbus)
     add_test(NAME example COMMAND sdbus_example)
+
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(sdbus_rpmsg_example examples/rpmsg/rpmsg.c)
+        target_link_libraries(sdbus_rpmsg_example PRIVATE sdbus rt)
+        add_test(NAME example_rpmsg COMMAND sdbus_rpmsg_example --self-test)
+        set_tests_properties(example_rpmsg PROPERTIES TIMEOUT 5)
+    endif()
 endif()
 if (NOT CMAKE_CROSSCOMPILING)
     add_test(NAME test_config
