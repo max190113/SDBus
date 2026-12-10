@@ -85,7 +85,8 @@ static void* sub_thr(void* p)
 
         uint16_t v[4]; uint32_t ts[4]; uint8_t q[4];
         sdbus_read_req_t rq = { .value_buf = v, .value_cap = sizeof v,
-                                .ts_buf = ts, .quality_buf = q };
+                                .ts_buf = ts, .ts_cap = 4,
+                                .quality_buf = q, .quality_cap = 4 };
         sdbus_poll_ent_t ent = { .dom = g_dom, .req = rq };
         sdbus_poll_meta_t pm;
         (void)sdbus_poll_copy(g_bus, &sub, &ent, 1, &pm);
@@ -139,7 +140,8 @@ int main(void)
 
     uint16_t v[4]; uint32_t ts[4]; uint8_t q[4];
     sdbus_read_req_t r = { .value_buf = v, .value_cap = sizeof v,
-                           .ts_buf = ts, .quality_buf = q };
+                           .ts_buf = ts, .ts_cap = 4,
+                           .quality_buf = q, .quality_cap = 4 };
     sdbus_read_meta_t m;
     CHECK(sdbus_read(g_bus, g_dom, &r, &m) == SDBUS_OK, "final read");
     CHECK(m.version.seq == st.commits, "front seq == commits");

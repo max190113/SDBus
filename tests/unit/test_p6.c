@@ -287,11 +287,19 @@ int main(void)
     /* 读回验证（含 meta） */
     uint16_t rv[4]; uint32_t rts[4]; uint8_t rq[4];
     sdbus_read_req_t rr = { .value_buf = rv, .value_cap = sizeof rv,
-                            .ts_buf = rts, .quality_buf = rq };
+                            .ts_buf = rts, .ts_cap = 4,
+                            .quality_buf = rq, .quality_cap = 4 };
     sdbus_read_meta_t rm;
     CHECK(sdbus_read(wb, dmono, &rr, &rm) == SDBUS_OK, "F read");
     CHECK(rv[0] == 1 && rv[1] == 2 && rv[2] == 3 && rv[3] == 4, "F read vals");
     CHECK(rts[0] == 13 && rts[2] == 13 && rq[3] == 2, "F read tsq");
+    rr.ts_cap = 3;
+    CHECK(sdbus_read(wb, dmono, &rr, &rm) == SDBUS_E_INVAL, "F read ts cap");
+    rr.ts_cap = 4;
+    rr.quality_cap = 3;
+    CHECK(sdbus_read(wb, dmono, &rr, &rm) == SDBUS_E_INVAL,
+          "F read quality cap");
+    rr.quality_cap = 4;
     rr.value_cap = 4;                                     /* 容量不足 */
     CHECK(sdbus_read(wb, dmono, &rr, &rm) == SDBUS_E_INVAL, "F read cap");
 
@@ -311,7 +319,8 @@ int main(void)
 
     /* 订阅（PERIODIC 语义） */
     sdbus_sub_t sub;
-    CHECK(sdbus_sub_init(wb, &sub, NULL, SDBUS_SUB_PERIODIC, 1) == SDBUS_OK,
+    const uint8_t mono_interest[] = { 1, 0 };
+    CHECK(sdbus_sub_init(wb, &sub, mono_interest, SDBUS_SUB_PERIODIC, 1) == SDBUS_OK,
           "F sub init");   /* every_n=1：base 相位下首拍未到期、commit 后到期 */
     sdbus_poll_meta_t pm;
     sdbus_poll_ent_t pe;
@@ -331,10 +340,19 @@ int main(void)
     /* 批量快照守卫与成功路径 */
     sdbus_read_batch_ent_t se = { .dom = dmono,
         .req = { .value_buf = rv, .value_cap = sizeof rv,
-                 .ts_buf = rts, .quality_buf = rq }, .meta = &rm };
+                 .ts_buf = rts, .ts_cap = 4,
+                 .quality_buf = rq, .quality_cap = 4 }, .meta = &rm };
     CHECK(sdbus_read_batch(NULL, &se, 1, NULL) == SDBUS_E_INVAL, "F snap null");
     CHECK(sdbus_read_batch(wb, &se, 1, NULL) == SDBUS_OK, "F snap ok");
     CHECK(rm.version.seq >= 1 && rv[0] == 1, "F snap vals");
+    se.req.ts_cap = 3;
+    CHECK(sdbus_read_batch(wb, &se, 1, NULL) == SDBUS_E_INVAL,
+          "F snap ts cap");
+    se.req.ts_cap = 4;
+    se.req.quality_cap = 3;
+    CHECK(sdbus_read_batch(wb, &se, 1, NULL) == SDBUS_E_INVAL,
+          "F snap quality cap");
+    se.req.quality_cap = 4;
     se.req.value_buf = NULL;
     CHECK(sdbus_read_batch(wb, &se, 1, NULL) == SDBUS_E_INVAL, "F snap buf");
     se.req.value_buf = rv; se.req.value_cap = 4;
@@ -424,7 +442,8 @@ int main(void)
         CHECK(sdbus_commit(mb) == SDBUS_OK, "H commit");
         uint16_t mv[2]; uint32_t mts[2];
         sdbus_read_req_t mr = { .value_buf = mv, .value_cap = sizeof mv,
-                                .ts_buf = mts, .quality_buf = NULL };
+                                .ts_buf = mts, .ts_cap = 2,
+                                .quality_buf = NULL };
         sdbus_read_meta_t mm;
         CHECK(sdbus_read(mb, md, &mr, &mm) == SDBUS_OK, "H read");
         CHECK(mm.version.commit_ts > 0, "H ms ts set");
@@ -494,6 +513,20 @@ int main(void)
         CHECK(sdbus_register_points(ob, od, &op, SIZE_MAX / sizeof(sdbus_type_t) + 1)
                   == SDBUS_E_INVAL, "J4 mul overflow");
         sdbus_destroy(ob);
+
+#if SIZE_MAX <= UINT32_MAX
+        /* 32-bit: pool pointer-array size multiplication must fail before alloc. */
+        sdbus_t* pool_overflow = mk_bus(UINT32_MAX, SDBUS_TS_US);
+        sdbus_point_desc_t pool_pt = { "p0", SDBUS_T_U32 };
+        CHECK(pool_overflow != NULL, "J4 pool overflow create");
+        if (pool_overflow) {
+            CHECK(reg_dom(pool_overflow, "pool", &pool_pt, 1) != NULL,
+                  "J4 pool overflow domain");
+            CHECK(sdbus_freeze(pool_overflow) == SDBUS_E_INVAL,
+                  "J4 pool pointer-array overflow");
+            sdbus_destroy(pool_overflow);
+        }
+#endif
 
         /* J5: DEAD 生命周期不能追加新域或读批量快照。 */
         sdbus_t* xb = mk_bus(3, SDBUS_TS_US);

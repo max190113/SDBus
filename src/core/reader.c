@@ -77,8 +77,7 @@ sdbus_status_t sdbus_read(sdbus_t* bus, sdbus_domain_t dom,
 {
     sdbus_status_t rc = sdbus_domain_check(bus, dom, SDBUS_S_RUN);
     if (rc) return rc;
-    if (!req || !req->value_buf ||
-        req->value_cap < dom->region.value_size) return SDBUS_E_INVAL;
+    if (!sdbus_read_req_valid(dom, req)) return SDBUS_E_INVAL;
 
     uint32_t retries = 0;
     sdbuf_t* b = sdbus_core_pin(bus, &retries);
@@ -100,8 +99,7 @@ sdbus_status_t sdbus_read_batch(sdbus_t* bus, sdbus_read_batch_ent_t* ents,
         sdbus_domain_t dom = ents[i].dom;
         sdbus_status_t rc = sdbus_domain_check(bus, dom, SDBUS_S_RUN);
         if (rc) return rc;
-        if (!ents[i].req.value_buf ||
-            ents[i].req.value_cap < dom->region.value_size)
+        if (!sdbus_read_req_valid(dom, &ents[i].req))
             return SDBUS_E_INVAL;
     }
     uint32_t retries = 0;

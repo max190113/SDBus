@@ -341,13 +341,15 @@ uint64_t       sdbus_now(const sdbus_t* bus);
 
 /* ---- 读路径 ---- */
 
-/** 读请求：调用方提供出参缓冲（容量契约见成员注释）。 */
+/** 读请求：调用方提供出参缓冲及容量；非 NULL 旁挂缓冲也会验证容量。 */
 typedef struct {
     void*    value_buf;   /**< 出：稠密值区整段 */
     size_t   value_cap;   /**< value_buf 容量（字节），
                               必须 ≥ sdbus_domain_value_size() */
     uint32_t* ts_buf;     /**< 出：旁挂 ts[]（域点数个），可 NULL */
+    size_t   ts_cap;      /**< ts_buf 容量（元素数）；非 NULL 时必须 ≥ 域点数 */
     uint8_t*  quality_buf;/**< 出：旁挂 quality[]（域点数个），可 NULL */
+    size_t   quality_cap; /**< quality_buf 容量（元素数）；非 NULL 时必须 ≥ 域点数 */
 } sdbus_read_req_t;
 
 /** 快照版本身份：序号与发布时间始终成对。 */
@@ -391,9 +393,9 @@ sdbus_status_t    sdbus_read(sdbus_t* bus, sdbus_domain_t dom,
  * @brief  无分配批量复制多个域的同一发布版本。
  * @param  ents 请求数组；n=0 时可为 NULL，仅返回版本。
  * @param  version 可为 NULL；非 NULL 时返回共同版本身份。
- * @retval SDBUS_E_INVAL 参数非法或值缓冲不足，所有输出不变。
+ * @retval SDBUS_E_INVAL 参数非法或任一输出缓冲不足，所有输出不变。
  * @retval SDBUS_E_NOTRUN 实例非 RUN，所有输出不变。
- * @note   每项 ts_buf/quality_buf 非 NULL 时须有域点数个元素；
+ * @note   每项非 NULL 的 ts_buf/quality_buf 须分别提供足够的元素容量；
  *         输出缓冲、元数据、version 和请求数组不得相互重叠。
  *         先校验全部请求，一次 pin/copy/unpin；返回后不持有历史版本。
  *         任意线程调用，destroy 前必须停止所有 API 调用。

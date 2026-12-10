@@ -157,7 +157,8 @@ static void* copy_thr(void* p)
         sdbus_poll_ent_t ent = {
             .dom = rd->dom,
             .req = { .value_buf = v, .value_cap = sizeof v,
-                     .ts_buf = ts, .quality_buf = q },
+                     .ts_buf = ts, .ts_cap = NCAN,
+                     .quality_buf = q, .quality_cap = NCAN },
         };
         sdbus_poll_meta_t pm;
         if (sdbus_poll_copy(rd->bus, &sub, &ent, 1, &pm) != SDBUS_OK) {
@@ -183,7 +184,8 @@ static void* copy_thr(void* p)
         sdbus_poll_ent_t ent = {
             .dom = rd->dom,
             .req = { .value_buf = v, .value_cap = sizeof v,
-                     .ts_buf = ts, .quality_buf = q },
+                     .ts_buf = ts, .ts_cap = NCAN,
+                     .quality_buf = q, .quality_cap = NCAN },
         };
         sdbus_poll_meta_t pm;
         if (sdbus_poll_copy(rd->bus, &sub, &ent, 1, &pm) != SDBUS_OK

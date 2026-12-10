@@ -133,7 +133,8 @@ int main(void)
     /* 3. 批量快照：结果由调用方持有，不持有库内版本 */
     uint16_t v[3]; uint32_t ts[3]; uint8_t q[3];
     sdbus_read_req_t rq = { .value_buf = v, .value_cap = sizeof v,
-                            .ts_buf = ts, .quality_buf = q };
+                            .ts_buf = ts, .ts_cap = 3,
+                            .quality_buf = q, .quality_cap = 3 };
     sdbus_read_meta_t m;
     sdbus_read_batch_ent_t ent = { .dom = cell, .req = rq, .meta = &m };
     sdbus_version_t version;

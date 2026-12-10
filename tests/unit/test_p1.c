@@ -53,7 +53,8 @@ static void t_init_version(void)
     sdbus_read_meta_t m;
 
     sdbus_read_req_t req = { .value_buf = vals, .value_cap = sizeof vals,
-                             .ts_buf = ts, .quality_buf = q };
+                             .ts_buf = ts, .ts_cap = 3,
+                             .quality_buf = q, .quality_cap = 3 };
     /* 固化①：freeze 即发布 seq=0 全零版本，无需 commit */
     CHECK(sdbus_read(b, cell, &req, &m) == SDBUS_OK, "initial read");
     CHECK(m.version.seq == 0, "initial seq=0");
@@ -104,7 +105,8 @@ static void t_visibility_and_meta(void)
     CHECK(wr_u16(b, cell, 2, 55) == SDBUS_OK, "write soc");
     CHECK(sdbus_commit(b) == SDBUS_OK, "commit 2");
     sdbus_read_req_t rf = { .value_buf = v2, .value_cap = sizeof v2,
-                            .ts_buf = ts, .quality_buf = q };
+                            .ts_buf = ts, .ts_cap = 3,
+                            .quality_buf = q, .quality_cap = 3 };
     CHECK(sdbus_read(b, cell, &rf, &m) == SDBUS_OK, "read full");
     CHECK(v2[0] == 0x1234 && v2[2] == 55, "dense values");
     CHECK(ts[2] == 1, "ts passthrough");
@@ -281,7 +283,8 @@ static void t_region_tail(void)
 
     uint16_t v[3]; uint32_t ts[3]; uint8_t q[3];
     sdbus_read_req_t r = { .value_buf = v, .value_cap = sizeof v,
-                           .ts_buf = ts, .quality_buf = q };
+                           .ts_buf = ts, .ts_cap = 3,
+                           .quality_buf = q, .quality_cap = 3 };
 
     /* 路径①：全部点带非零 quality 写入并 commit */
     sdbus_wr_ent_t e[3];

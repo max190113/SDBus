@@ -408,7 +408,8 @@ static void *scan_thread(void *arg)
             sdbus_read_meta_t meta;
             sdbus_read_req_t req = {
                 .value_buf = ctx->val, .value_cap = ctx->val_cap,
-                .ts_buf = ctx->ts, .quality_buf = ctx->qual };
+                .ts_buf = ctx->ts, .ts_cap = CELLS,
+                .quality_buf = ctx->qual, .quality_cap = CELLS };
             sdbus_status_t rc = sdbus_read(bus, clu[c], &req, &meta);
             check(rc == SDBUS_OK, "scan read");
             seq = meta.version.seq;
@@ -597,7 +598,9 @@ int main(int argc, char **argv)
         scada.ents[d].req.value_buf = malloc(cap);
         scada.ents[d].req.value_cap = cap;
         scada.ents[d].req.ts_buf = malloc(np * sizeof(uint32_t));
+        scada.ents[d].req.ts_cap = np;
         scada.ents[d].req.quality_buf = malloc(np);
+        scada.ents[d].req.quality_cap = np;
         check(scada.ents[d].req.value_buf && scada.ents[d].req.ts_buf &&
               scada.ents[d].req.quality_buf, "scada buffers");
     }

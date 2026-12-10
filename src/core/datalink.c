@@ -29,11 +29,13 @@ sdbus_status_t sdbus_pool_init(sdbus_t* bus)
     /* 下界 3 = front + back + 至少一个回收槽：候选 back 必须同时排除
      * front 与 back（见 commit 注释），池小于 3 则永远无可提交候选 */
     if (bus->pool_n_cfg < 3) return SDBUS_E_INVAL;
+    size_t pool_bytes = sizeof *bus->pool * (size_t)bus->pool_n_cfg;
+    if (pool_bytes / bus->pool_n_cfg != sizeof *bus->pool)
+        return SDBUS_E_INVAL;
 
-    bus->pool = (sdbuf_t**)sdbus_plat_alloc(
-        sizeof(sdbus_t*) * bus->pool_n_cfg, 0);
+    bus->pool = (sdbuf_t**)sdbus_plat_alloc(pool_bytes, 0);
     if (!bus->pool) return SDBUS_E_INVAL;
-    memset(bus->pool, 0, sizeof(sdbuf_t*) * bus->pool_n_cfg);
+    memset(bus->pool, 0, pool_bytes);
 
     for (uint32_t i = 0; i < bus->pool_n_cfg; i++) {
         /* 独立分配（连续大块留给 O5 巨页/静态段 port 位）

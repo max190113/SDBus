@@ -89,6 +89,15 @@ sdbus_status_t sdbus_core_copy_out(const sdbus_t* bus,
                                    sdbus_read_req_t* req,
                                    sdbus_read_meta_t* meta);
 
+static inline int sdbus_read_req_valid(const sdbus_domain_t dom,
+                                       const sdbus_read_req_t* req)
+{
+    return req && req->value_buf &&
+           req->value_cap >= dom->region.value_size &&
+           (!req->ts_buf || req->ts_cap >= dom->n_points) &&
+           (!req->quality_buf || req->quality_cap >= dom->n_points);
+}
+
 /* data 尾部的 per-domain 完整序号与最后更新时间，元数据起点 8 字节对齐。
  *
  * 严格别名（api-review P2）：data 是 uint8_t 对象，直接以 uint64_t*

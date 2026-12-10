@@ -355,8 +355,9 @@ sdbus_status_t sdbus_commit(sdbus_t*);
 /* 读路径（任意线程；值区原样拷贝，保布局，访问用类型内联取值器） */
 typedef struct {
     void*    value_buf;  size_t value_cap;  /* 出：稠密值区 */
-    uint32_t* ts_buf;                     /* 出：旁挂 ts[]，可 NULL */
-    uint8_t*  quality_buf;                /* 出：旁挂 quality[]，可 NULL */
+    uint32_t* ts_buf;    size_t ts_cap;    /* 出：旁挂 ts[]，容量为元素数 */
+    uint8_t*  quality_buf;
+    size_t   quality_cap;                    /* 出：quality[] 容量为元素数 */
 } sdbus_read_req_t;
 typedef struct { uint64_t seq, commit_ts; } sdbus_version_t;
 typedef struct {

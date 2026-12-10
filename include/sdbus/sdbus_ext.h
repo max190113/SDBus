@@ -90,6 +90,8 @@ typedef struct {
  * @note   校验全部先于 pin（同 commit 的 E_BUSY 纪律：游标与背板
  *         不动）；changed 对每个 ents 项报告 pin 版本相对 last_seq 的
  *         更新状态，即使 delivered=0 也有效；成功交付才推进 last_seq。
+ *         n>0 时 ents 必须恰好覆盖每个关注域一次，防止漏交付的域更新被
+ *         全局游标消费；仅 PERIODIC 模式允许 n=0 作只判到期/推进游标用。
  */
 sdbus_status_t sdbus_poll_copy(sdbus_t* bus, sdbus_sub_t* sub,
                                sdbus_poll_ent_t* ents, size_t n,

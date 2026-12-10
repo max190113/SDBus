@@ -157,7 +157,8 @@ static void t_generated_code(void)
 
     uint8_t vb[64]; uint32_t ts[8]; uint8_t q[8];
     sdbus_read_req_t rq = { .value_buf = vb, .value_cap = sizeof vb,
-                            .ts_buf = ts, .quality_buf = q };
+                            .ts_buf = ts, .ts_cap = 8,
+                            .quality_buf = q, .quality_cap = 8 };
     sdbus_read_meta_t m;
     CHECK(sdbus_read(b, cell, &rq, &m) == SDBUS_OK, "gc read");
     CHECK(sdbusd_cellpack_cell_volt(vb) == 3210, "gc accessor u16");

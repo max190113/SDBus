@@ -80,20 +80,18 @@ static int has_changes(const sdbus_t* bus, const sdbus_sub_t* sub,
 }
 
 /* pin 后统一判定到期，并写入 poll 级元数据 */
-static int judge_due(sdbus_t* bus, sdbus_sub_t* sub, sdbuf_t* b,
-                     sdbus_poll_meta_t* meta /* 可 NULL */)
+static int judge_due(const sdbus_sub_t* sub, const sdbuf_t* b,
+                     uint64_t seq, int any_changed, sdbus_poll_meta_t* meta)
 {
-    int changed = has_changes(bus, sub, b);
     int due;
     uint64_t skipped = 0;
-    uint64_t bseq = sdbus_a_load_rlx64(&b->seq);   /* pin 下稳定 */
 
     if (sub->mode == SDBUS_SUB_UPDATES) {
-        due = changed;                      /* 不比较值，同值写入也是更新 */
-        if (due) skipped = bseq - sub->last_seq - 1;
+        due = any_changed;                  /* 不比较值，同值写入也是更新 */
+        if (due) skipped = seq - sub->last_seq - 1;
     } else {
         /* 周期相位以 base_seq 为原点（订阅建立时的版本），整数除法 */
-        uint64_t q_now  = (bseq - sub->base_seq) / sub->every_n;
+        uint64_t q_now  = (seq - sub->base_seq) / sub->every_n;
         uint64_t q_last = (sub->last_seq - sub->base_seq) / sub->every_n;
         due = (q_now > q_last);             /* 关注域未更新也交付 */
         if (due) skipped = q_now - q_last - 1;
@@ -101,7 +99,7 @@ static int judge_due(sdbus_t* bus, sdbus_sub_t* sub, sdbuf_t* b,
 
     if (meta) {
         memset(meta, 0, sizeof *meta);
-        meta->version.seq       = bseq;
+        meta->version.seq       = seq;
         meta->version.commit_ts = b->commit_ts;
         meta->delivered = due ? 1u : 0u;
         if (due) meta->skipped = skipped;
@@ -120,33 +118,42 @@ sdbus_status_t sdbus_poll_copy(sdbus_t* bus, sdbus_sub_t* sub,
     /* 参数校验全部先于 pin：E_INVAL/E_RANGE 零副作用（与 commit 的
      * E_BUSY 零副作用同一纪律——游标与后台都不动） */
     if (n && !ents) return SDBUS_E_INVAL;
+    if (n && n != sub->n_interest) return SDBUS_E_INVAL;
+    if (!n && sub->n_interest && sub->mode == SDBUS_SUB_UPDATES)
+        return SDBUS_E_INVAL;
+    uint8_t seen[SDBUS_MAX_DOMAINS] = { 0 };
     for (size_t k = 0; k < n; k++) {
         sdbus_domain_t dom = ents[k].dom;
         rc = sdbus_domain_check(bus, dom, SDBUS_S_RUN);
         if (rc) return rc;
         if (!sub->interest[dom->id]) return SDBUS_E_INVAL;
+        if (seen[dom->id]) return SDBUS_E_INVAL;
+        seen[dom->id] = 1;
         const sdbus_read_req_t* rq = &ents[k].req;
-        if (!rq->value_buf || rq->value_cap < dom->region.value_size)
-            return SDBUS_E_INVAL;
+        if (!sdbus_read_req_valid(dom, rq)) return SDBUS_E_INVAL;
     }
 
     uint32_t retries = 0;
     sdbuf_t* b = sdbus_core_pin(bus, &retries);
     if (!b) return SDBUS_E_NOTRUN;          /* pin 期间被 deactivate（§7a） */
 
-    for (size_t k = 0; k < n; k++)
-        ents[k].changed = (uint8_t)
-            (sdbuf_dseq_get(b, bus->data_size, ents[k].dom->id)
-                > sub->last_seq);
+    const uint64_t seq = sdbus_a_load_rlx64(&b->seq);
+    int any_changed = 0;
+    for (size_t k = 0; k < n; k++) {
+        int changed = sdbuf_dseq_get(b, bus->data_size, ents[k].dom->id)
+                      > sub->last_seq;
+        ents[k].changed = (uint8_t)changed;
+        any_changed |= changed;
+    }
 
-    int due = judge_due(bus, sub, b, meta);
+    int due = judge_due(sub, b, seq, any_changed, meta);
     if (!due) { sdbus_core_unpin(b); return SDBUS_OK; }   /* 游标不动 */
 
     /* 交付 = 关注域从同一次 pin 的版本拷出（版本一致；不补发中间版本），
      * 拷出不可能失败（容量已校验）→ 成功交付推进 last_seq */
     for (size_t k = 0; k < n; k++)
         sdbus_core_copy_out(bus, ents[k].dom, b, &ents[k].req, NULL);
-    sub->last_seq = sdbus_a_load_rlx64(&b->seq);
+    sub->last_seq = seq;
     sdbus_core_unpin(b);
     return SDBUS_OK;
 }
@@ -165,7 +172,9 @@ sdbus_status_t sdbus_poll_view(sdbus_t* bus, sdbus_sub_t* sub,
     sdbuf_t* b = sdbus_core_pin(bus, &retries);
     if (!b) return SDBUS_E_NOTRUN;          /* pin 期间被 deactivate（§7a） */
 
-    int due = judge_due(bus, sub, b, meta);
+    const uint64_t seq = sdbus_a_load_rlx64(&b->seq);
+    int any_changed = sub->mode == SDBUS_SUB_UPDATES && has_changes(bus, sub, b);
+    int due = judge_due(sub, b, seq, any_changed, meta);
     if (!due) { sdbus_core_unpin(b); return SDBUS_OK; }   /* 游标不动 */
 
     /* 逐关注域回调：交付该版本内本域的只读视图 sdbus_view_t（版本
@@ -173,7 +182,6 @@ sdbus_status_t sdbus_poll_view(sdbus_t* bus, sdbus_sub_t* sub,
      * 本版本内更新与上次交付以来的更新）。
      * 回调内只应做纯内存操作（现场编码/复制）；回调返回后立即
      * 解 pin——借用不可越出本函数（spec 05 §3） */
-    const uint64_t seq_now = sdbus_a_load_rlx64(&b->seq);
     for (size_t i = 0; i < bus->n_domains; i++) {
         if (!sub->interest[i]) continue;
         sdbus_domain_t dom = &bus->domains[i];
@@ -181,7 +189,7 @@ sdbus_status_t sdbus_poll_view(sdbus_t* bus, sdbus_sub_t* sub,
 
         sdbus_view_t vw;
         vw.dom        = dom;
-        vw.version.seq       = seq_now;
+        vw.version.seq       = seq;
         vw.version.commit_ts = b->commit_ts;
         vw.value_buf  = b->data + dom->region.value_off;
         vw.ts         = (const uint32_t*)(b->data + dom->region.ts_off);
@@ -199,7 +207,7 @@ sdbus_status_t sdbus_poll_view(sdbus_t* bus, sdbus_sub_t* sub,
 
         fn(&vw, udata);
     }
-    sub->last_seq = sdbus_a_load_rlx64(&b->seq);
+    sub->last_seq = seq;
     sdbus_core_unpin(b);
     return SDBUS_OK;
 }

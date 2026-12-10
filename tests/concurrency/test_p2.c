@@ -269,7 +269,8 @@ static void t_snapshot_invalid(void)
     sdbus_read_batch_ent_t e[] = {
         { .dom = dom_at(b, "cellpack"),
           .req = { .value_buf = cell, .value_cap = sizeof cell,
-                   .ts_buf = ts, .quality_buf = quality }, .meta = &meta[0] },
+                   .ts_buf = ts, .ts_cap = 3,
+                   .quality_buf = quality, .quality_cap = 3 }, .meta = &meta[0] },
         { .dom = dom_at(b, "power"),
           .req = { .value_buf = pwr, .value_cap = sizeof pwr }, .meta = &meta[1] },
     };

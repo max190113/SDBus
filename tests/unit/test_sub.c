@@ -75,7 +75,8 @@ static sdbus_read_req_t req_a(void)
     static uint32_t  ts[2];
     static uint8_t   q[2];
     return (sdbus_read_req_t){ .value_buf = vb, .value_cap = sizeof vb,
-                               .ts_buf = ts, .quality_buf = q };
+                               .ts_buf = ts, .ts_cap = 2,
+                               .quality_buf = q, .quality_cap = 2 };
 }
 /* ---- B/单独 u32 点的 4 字节缓冲 ---- */
 static sdbus_read_req_t req_b(void)
@@ -97,13 +98,16 @@ static void t_update_basic(sdbus_t* b, sdbus_domain_t A, sdbus_domain_t B2)
     sdbus_destroy(pb);
 
     sdbus_sub_t s;
-    CHECK(sub_all(b, &s, SDBUS_SUB_UPDATES, 0) != NULL, "sub init");
+    const uint8_t interest_ab[] = { 1, 1, 0 };
+    CHECK(sdbus_sub_init(b, &s, interest_ab, SDBUS_SUB_UPDATES, 0)
+              == SDBUS_OK, "sub init");
     CHECK(sdbus_sub_init(b, &s, (const uint8_t[]){ 0, 2, 1 },
                          SDBUS_SUB_UPDATES, 0) == SDBUS_E_INVAL,
           "interest 取值非 0/1");
     CHECK(sdbus_sub_init(b, &s, NULL, SDBUS_SUB_PERIODIC, 0)
               == SDBUS_E_INVAL, "periodic N=0");
-    CHECK(sub_all(b, &s, SDBUS_SUB_UPDATES, 0) != NULL, "re-init");
+    CHECK(sdbus_sub_init(b, &s, interest_ab, SDBUS_SUB_UPDATES, 0)
+              == SDBUS_OK, "re-init");
 
     sdbus_poll_meta_t mt;
     sdbus_poll_ent_t ent[2] = {
@@ -117,6 +121,14 @@ static void t_update_basic(sdbus_t* b, sdbus_domain_t A, sdbus_domain_t B2)
     /* 写 A → 交付 A 位；ts/quality 同版本拷出；关注切片整组交付 */
     CHECK(wr_u32(b, A, 0, 11) == SDBUS_OK && sdbus_commit(b) == SDBUS_OK,
           "commit seq1");
+    CHECK(sdbus_poll_copy(b, &s, NULL, 0, &mt) == SDBUS_E_INVAL,
+          "empty update poll cannot consume the subscription");
+    sdbus_poll_ent_t partial = ent[0];
+    sdbus_poll_ent_t duplicate[2] = { ent[0], ent[0] };
+    CHECK(sdbus_poll_copy(b, &s, &partial, 1, &mt) == SDBUS_E_INVAL,
+          "partial poll cannot consume the whole subscription");
+    CHECK(sdbus_poll_copy(b, &s, duplicate, 2, &mt) == SDBUS_E_INVAL,
+          "duplicate domain cannot replace a missing interest");
     CHECK(sdbus_poll_copy(b, &s, ent, 2, &mt) == SDBUS_OK, "poll seq1");
     CHECK(mt.delivered == 1 && mt.skipped == 0, "deliver seq1");
     CHECK(ent[0].changed == 1 && ent[1].changed == 0,
@@ -129,19 +141,27 @@ static void t_update_basic(sdbus_t* b, sdbus_domain_t A, sdbus_domain_t B2)
     CHECK(mt.delivered == 0, "no re-delivery (same seq)");
 
     /* 校验零副作用：E_INVAL 后游标不动，合法 poll 仍按未交付到期 */
-    sdbus_poll_ent_t badcap[1] = {
-        { .dom = A, .req = { .value_buf = req_a().value_buf,
-                             .value_cap = 4 } } };
-    CHECK(sdbus_poll_copy(b, &s, badcap, 1, &mt) == SDBUS_E_INVAL,
+    sdbus_poll_ent_t badcap[2] = { ent[0], ent[1] };
+    badcap[0].req.value_cap = 4;
+    CHECK(sdbus_poll_copy(b, &s, badcap, 2, &mt) == SDBUS_E_INVAL,
           "cap 偏小 E_INVAL");
+    sdbus_poll_ent_t bad_ts[2] = { ent[0], ent[1] };
+    bad_ts[0].req.ts_cap = 1;
+    CHECK(sdbus_poll_copy(b, &s, bad_ts, 2, &mt) == SDBUS_E_INVAL,
+          "short ts capacity E_INVAL");
+    bad_ts[0] = ent[0];
+    bad_ts[0].req.quality_cap = 1;
+    CHECK(sdbus_poll_copy(b, &s, bad_ts, 2, &mt) == SDBUS_E_INVAL,
+          "short quality capacity E_INVAL");
     CHECK(sdbus_poll_copy(b, &s, NULL, 1, &mt) == SDBUS_E_INVAL,
           "ents NULL E_INVAL");
     CHECK(wr_u32(b, A, 0, 22) == SDBUS_OK && sdbus_commit(b) == SDBUS_OK,
           "commit seq2");
-    CHECK(sdbus_poll_copy(b, &s, ent, 2, &mt) == SDBUS_OK, "poll seq2");
-    CHECK(mt.delivered == 1 && ent[0].changed == 1 && ent[1].changed == 0,
-          "deliver seq2 with per-domain flags");
-    memcpy(&v, ent[0].req.value_buf, 4);
+    sdbus_poll_ent_t reversed[2] = { ent[1], ent[0] };
+    CHECK(sdbus_poll_copy(b, &s, reversed, 2, &mt) == SDBUS_OK, "poll seq2");
+    CHECK(mt.delivered == 1 && reversed[0].changed == 0 &&
+          reversed[1].changed == 1, "only last entry changed, still delivers");
+    memcpy(&v, reversed[1].req.value_buf, 4);
     CHECK(v == 22, "copy seq2");
     /* B 仍在掩码内：非更新域也整组随版本拷出（同一 pin 的版本） */
     CHECK(sdbus_poll_copy(b, &s, ent, 2, &mt) == SDBUS_OK &&
@@ -154,7 +174,9 @@ static void t_merge_and_scope(sdbus_t* b, sdbus_domain_t A, sdbus_domain_t C,
     (void)B2;
 
     sdbus_sub_t s;
-    CHECK(sub_all(b, &s, SDBUS_SUB_UPDATES, 0) != NULL, "sub init");
+    CHECK(sdbus_sub_init(b, &s, (const uint8_t[]){ 1, 0, 0 },
+                         SDBUS_SUB_UPDATES, 0) == SDBUS_OK,
+          "sub init for A-only copy");
 
     /* 跳拍合并：两次 commit 不 poll，交付最新版并上报跳过的版本数 */
     CHECK(wr_u32(b, A, 1, 33) == SDBUS_OK && sdbus_commit(b) == SDBUS_OK,
@@ -205,10 +227,11 @@ static void t_merge_and_scope(sdbus_t* b, sdbus_domain_t A, sdbus_domain_t C,
           "ent outside interest E_INVAL");
 }
 
-static void t_periodic(sdbus_t* b)
+static void t_periodic(sdbus_t* b, sdbus_domain_t A)
 {
     sdbus_sub_t sp;
-    CHECK(sub_all(b, &sp, SDBUS_SUB_PERIODIC, 2) != NULL, "periodic N=2");
+    CHECK(sdbus_sub_init(b, &sp, (const uint8_t[]){ 1, 0, 0 },
+                         SDBUS_SUB_PERIODIC, 2) == SDBUS_OK, "periodic N=2");
     uint64_t base = sp.base_seq;
     CHECK(base == 8, "phase at current seq");
 
@@ -216,10 +239,12 @@ static void t_periodic(sdbus_t* b)
     /* 空交付判定：ents 数为 0，只到期不拷数据（周期交付可无 ents） */
     CHECK(sdbus_poll_copy(b, &sp, NULL, 0, &mt) == SDBUS_OK &&
           mt.delivered == 0, "base not delivered");
-    /* N-1 拍（空 commit 推进 seq）：不交付 */
-    CHECK(sdbus_commit(b) == SDBUS_OK, "commit");
-    CHECK(sdbus_poll_copy(b, &sp, NULL, 0, &mt) == SDBUS_OK &&
-          mt.delivered == 0, "N-1 not delivered");
+    /* N-1 拍：关注域更新也不提前交付。 */
+    CHECK(wr_u32(b, A, 0, 42) == SDBUS_OK && sdbus_commit(b) == SDBUS_OK,
+          "commit before period is due");
+    sdbus_poll_ent_t ent = { .dom = A, .req = req_a() };
+    CHECK(sdbus_poll_copy(b, &sp, &ent, 1, &mt) == SDBUS_OK &&
+          mt.delivered == 0 && ent.changed == 1, "N-1 changed, not delivered");
     /* 第 N 拍：交付（关注域未更新也交付） */
     CHECK(sdbus_commit(b) == SDBUS_OK, "commit");
     CHECK(sdbus_poll_copy(b, &sp, NULL, 0, &mt) == SDBUS_OK &&
@@ -464,7 +489,7 @@ int main(void)
 
     t_update_basic(b, A, B);
     t_merge_and_scope(b, A, C, B);
-    t_periodic(b);
+    t_periodic(b, A);
 
     sdbus_sub_t sv_for_gen;
     CHECK(sub_all(b, &sv_for_gen, SDBUS_SUB_UPDATES, 0) != NULL,

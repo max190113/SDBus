@@ -124,7 +124,8 @@ int main(void)
     /* 活值读 */
     uint32_t v[2]; uint32_t ts[2]; uint8_t q[2];
     sdbus_read_req_t req = { .value_buf = v, .value_cap = sizeof v,
-                             .ts_buf = ts, .quality_buf = q };
+                             .ts_buf = ts, .ts_cap = 2,
+                             .quality_buf = q, .quality_cap = 2 };
     sdbus_read_meta_t meta;
     CHECK(sdbus_read(b, dom, &req, &meta) == SDBUS_OK, "read");
     CHECK(v[0] == 100 && v[1] == 200, "read values");
@@ -147,7 +148,8 @@ int main(void)
           "poll_view");
     sdbus_poll_ent_t ent = { .dom = dom,
                              .req = { .value_buf = v, .value_cap = sizeof v,
-                                      .ts_buf = ts, .quality_buf = q } };
+                                      .ts_buf = ts, .ts_cap = 2,
+                                      .quality_buf = q, .quality_cap = 2 } };
     CHECK(sdbus_poll_copy(b, &sub, &ent, 1, &pm) == SDBUS_OK
           && pm.delivered == 0 && ent.changed == 0, "poll_copy drained");
 
