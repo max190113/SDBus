@@ -24,11 +24,11 @@ static volatile uint32_t g_isr_reads, g_isr_fail_line, g_isr_last_k;
 static uint32_t check_snapshot(uint32_t* k_out)
 {
     uint16_t c[2]; float p[2];
-    sdbus_snapshot_ent_t ents[] = {
+    sdbus_read_batch_ent_t ents[] = {
         { .dom = g_cell, .req = { .value_buf = c, .value_cap = sizeof c } },
         { .dom = g_pwr, .req = { .value_buf = p, .value_cap = sizeof p } },
     };
-    if (sdbus_snapshot_copy(g_bus, ents, 2, NULL)) return __LINE__;
+    if (sdbus_read_batch(g_bus, ents, 2, NULL)) return __LINE__;
     if (c[0] != c[1])               return __LINE__;
     if (p[0] != (float)c[0])        return __LINE__;
     if (p[1] != (float)c[0] / 2.0f) return __LINE__;

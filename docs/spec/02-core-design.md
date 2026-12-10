@@ -371,8 +371,8 @@ typedef struct {
     sdbus_domain_t dom;
     sdbus_read_req_t req;
     sdbus_read_meta_t* meta; /* 可 NULL */
-} sdbus_snapshot_ent_t;
-sdbus_status_t     sdbus_snapshot_copy(sdbus_t*, sdbus_snapshot_ent_t*,
+} sdbus_read_batch_ent_t;
+sdbus_status_t     sdbus_read_batch(sdbus_t*, sdbus_read_batch_ent_t*,
                                        size_t n, sdbus_version_t* version);
 
 /* 观测（任意线程，只读） */

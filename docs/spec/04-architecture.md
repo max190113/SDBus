@@ -122,7 +122,7 @@ sequenceDiagram
     end
 ```
 
-### 3.2 读者 pin（任意线程；read / snapshot_copy 共用，含重试路径）
+### 3.2 读者 pin（任意线程；read / read_batch 共用，含重试路径）
 
 ```mermaid
 sequenceDiagram
@@ -154,7 +154,7 @@ sequenceDiagram
     H->>S: create → BUILD
     H->>S: register_domain / register_points ×N
     H->>S: freeze（发布 seq=0 全零初始版本）→ RUN
-    R->>S: snapshot_copy → 校验并 pin 当前版本
+    R->>S: read_batch → 校验并 pin 当前版本
     H->>S: deactivate → DEAD（不再接受新运行操作）
     Note over S: 已在飞的复制可完成，池保留到 destroy
     R->>S: 复制所有域并 unpin 后返回
@@ -194,8 +194,8 @@ stateDiagram-v2
 | BUILD | register_domain / points | 配额未满、名字合法 | BUILD | 追加描述；违者 EINVAL / ENAMETOOLONG |
 | BUILD | freeze | — | RUN | 布局计算、构建名字表、池清零、发布 seq=0 初始版 |
 | RUN | write_frame / commit | 宿主串行契约 | RUN | §3.1 时序；池尽 E_BUSY |
-| RUN | read / snapshot_copy 等 | — | RUN | pin 协议；BUILD 早期调用者此处不可能 |
-| BUILD | read / snapshot_copy | — | BUILD | 返回 ENOTRUN（§7a 一致错误路径） |
+| RUN | read / read_batch 等 | — | RUN | pin 协议；BUILD 早期调用者此处不可能 |
+| BUILD | read / read_batch | — | BUILD | 返回 ENOTRUN（§7a 一致错误路径） |
 | RUN | deactivate | — | DEAD | 禁止新运行操作；布局、名字表和池保留 |
 | BUILD/RUN/DEAD | destroy | 外部停止所有 API 调用；debug pins==0 | 已释放 | 释放池与实例；断言失败 → abort+诊断 |
 

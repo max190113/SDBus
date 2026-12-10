@@ -90,8 +90,8 @@ sdbus_status_t sdbus_read(sdbus_t* bus, sdbus_domain_t dom,
 }
 
 /* 所有请求先校验，一次 pin 后复制全部域。 */
-sdbus_status_t sdbus_snapshot_copy(sdbus_t* bus, sdbus_snapshot_ent_t* ents,
-                                   size_t n, sdbus_version_t* version)
+sdbus_status_t sdbus_read_batch(sdbus_t* bus, sdbus_read_batch_ent_t* ents,
+                                 size_t n, sdbus_version_t* version)
 {
     if (!bus || bus->magic != SDBUS_BUS_MAGIC) return SDBUS_E_INVAL;
     if (sdbus_a_load_acq32(&bus->state) != SDBUS_S_RUN) return SDBUS_E_NOTRUN;

@@ -77,7 +77,7 @@ sdbus_status_t sdbus_commit(sdbus_t*);   /* 后台buffer→原子切前台，一
 ```c
 sdbus_status_t sdbus_read(sdbus_t*, sdbus_domain_t,
                           sdbus_read_req_t*, sdbus_read_meta_t*);
-sdbus_status_t sdbus_snapshot_copy(sdbus_t*, sdbus_snapshot_ent_t*,
+sdbus_status_t sdbus_read_batch(sdbus_t*, sdbus_read_batch_ent_t*,
                                    size_t n, sdbus_version_t*);
 ```
 
@@ -98,7 +98,7 @@ sdbus_status_t sdbus_snapshot_copy(sdbus_t*, sdbus_snapshot_ent_t*,
 
 - mmap 直读属于 Linux 多进程部署形态的旁路路径：消费者自 mmap，
   按公开的内存布局 + ptr+seq 原子编码契约做一致性校验（seqlock 语义）。
-- Core 不提供、不感知该路径；Core API（read/snapshot_copy）为唯一进程内契约。
+- Core 不提供、不感知该路径；Core API（read/read_batch）为唯一进程内契约。
 
 ## 9. 观测接口（预留）
 

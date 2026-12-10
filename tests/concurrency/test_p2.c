@@ -266,7 +266,7 @@ static void t_snapshot_invalid(void)
     sdbus_version_t version = { 22, 23 };
     memset(meta, 0x5a, sizeof meta);
     memcpy(saved_meta, meta, sizeof meta);
-    sdbus_snapshot_ent_t e[] = {
+    sdbus_read_batch_ent_t e[] = {
         { .dom = dom_at(b, "cellpack"),
           .req = { .value_buf = cell, .value_cap = sizeof cell,
                    .ts_buf = ts, .quality_buf = quality }, .meta = &meta[0] },
@@ -274,7 +274,7 @@ static void t_snapshot_invalid(void)
           .req = { .value_buf = pwr, .value_cap = sizeof pwr }, .meta = &meta[1] },
     };
     e[1].req.value_cap = sizeof pwr - 1;
-    CHECK(sdbus_snapshot_copy(b, e, 2, &version) == SDBUS_E_INVAL,
+    CHECK(sdbus_read_batch(b, e, 2, &version) == SDBUS_E_INVAL,
           "batch invalid second capacity");
     CHECK(cell[0] == 11 && cell[1] == 12 && cell[2] == 13 &&
           pwr[0] == 14 && pwr[1] == 15 && ts[0] == 16 &&
@@ -285,23 +285,23 @@ static void t_snapshot_invalid(void)
           "invalid batch leaves all outputs unchanged");
     e[1].req.value_cap = sizeof pwr;
     e[1].dom = dom_at(other, "power");
-    CHECK(sdbus_snapshot_copy(b, e, 2, &version) == SDBUS_E_INVAL,
+    CHECK(sdbus_read_batch(b, e, 2, &version) == SDBUS_E_INVAL,
           "batch rejects foreign domain");
     CHECK(cell[0] == 11 && memcmp(meta, saved_meta, sizeof meta) == 0 &&
           version.seq == 22, "foreign domain leaves output unchanged");
-    CHECK(sdbus_snapshot_copy(b, NULL, 1, &version) == SDBUS_E_INVAL,
+    CHECK(sdbus_read_batch(b, NULL, 1, &version) == SDBUS_E_INVAL,
           "batch null array");
-    CHECK(sdbus_snapshot_copy(b, NULL, 0, &version) == SDBUS_OK &&
+    CHECK(sdbus_read_batch(b, NULL, 0, &version) == SDBUS_OK &&
           version.seq == 0, "empty batch returns version");
     e[1].dom = dom_at(b, "power");
     e[1].req.value_buf = NULL;
     version.seq = 22;
-    CHECK(sdbus_snapshot_copy(b, e, 2, &version) == SDBUS_E_INVAL &&
+    CHECK(sdbus_read_batch(b, e, 2, &version) == SDBUS_E_INVAL &&
           cell[0] == 11 && version.seq == 22, "null buffer leaves output intact");
     e[1].req.value_buf = pwr;
     CHECK(wr_u16(b, e[0].dom, 0, 42) == SDBUS_OK &&
           sdbus_commit(b) == SDBUS_OK, "batch metadata commit");
-    CHECK(sdbus_snapshot_copy(b, e, 2, &version) == SDBUS_OK &&
+    CHECK(sdbus_read_batch(b, e, 2, &version) == SDBUS_OK &&
           cell[0] == 42 && ts[0] == 1 && quality[0] == 3 &&
           meta[0].last_dirty == 1 && meta[0].updated_this_seq == 1 &&
           meta[1].last_dirty == 0 && meta[1].updated_this_seq == 0 &&
@@ -312,7 +312,7 @@ static void t_snapshot_invalid(void)
     CHECK(sdbus_deactivate(b) == SDBUS_OK, "batch deactivate");
     version.seq = 22;
     cell[0] = 11;
-    CHECK(sdbus_snapshot_copy(b, e, 2, &version) == SDBUS_E_NOTRUN &&
+    CHECK(sdbus_read_batch(b, e, 2, &version) == SDBUS_E_NOTRUN &&
           cell[0] == 11 && version.seq == 22, "dead batch leaves outputs intact");
     sdbus_destroy(other);
     sdbus_destroy(b);
@@ -337,12 +337,12 @@ static void* batch_reader(void* p)
     uint16_t a[NCANARY], b[NCANARY];
     sdbus_read_meta_t ma, mb;
     sdbus_version_t version;
-    sdbus_snapshot_ent_t e[] = {
+    sdbus_read_batch_ent_t e[] = {
         { .dom = c->a, .req = { .value_buf = a, .value_cap = sizeof a }, .meta = &ma },
         { .dom = c->bdom, .req = { .value_buf = b, .value_cap = sizeof b }, .meta = &mb },
     };
     while (!atomic_load(&c->stop)) {
-        if (sdbus_snapshot_copy(c->b, e, 2, &version) != SDBUS_OK) {
+        if (sdbus_read_batch(c->b, e, 2, &version) != SDBUS_OK) {
             atomic_fetch_add(&c->errors, 1);
             continue;
         }

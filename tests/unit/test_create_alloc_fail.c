@@ -69,13 +69,13 @@ int main(void)
     uint32_t value = 99;
     sdbus_read_meta_t meta;
     sdbus_version_t version;
-    sdbus_snapshot_ent_t ent = { .dom = dom,
+    sdbus_read_batch_ent_t ent = { .dom = dom,
         .req = { .value_buf = &value, .value_cap = sizeof value }, .meta = &meta };
     size_t before_alloc = alloc_calls, before_free = free_calls;
     fail_on_call = alloc_calls + 1;
-    CHECK(sdbus_snapshot_copy(bus, &ent, 1, &version) == SDBUS_OK);
+    CHECK(sdbus_read_batch(bus, &ent, 1, &version) == SDBUS_OK);
     CHECK(value == 0 && version.seq == 0 && meta.version.seq == 0);
-    CHECK(sdbus_snapshot_copy(bus, NULL, 0, &version) == SDBUS_OK);
+    CHECK(sdbus_read_batch(bus, NULL, 0, &version) == SDBUS_OK);
     CHECK(alloc_calls == before_alloc && free_calls == before_free);
     sdbus_destroy(bus);
     CHECK(live_allocations == 0);

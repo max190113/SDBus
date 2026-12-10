@@ -11,7 +11,7 @@ C11 + C ABI，单进程裸用 / MCU 静态段 / 共享内存形态共用同一 C
 
 - 数据按**类型化域**组织（cellpack、power……），每域值区稠密、
   ts/quality 旁挂；
-- 写方 `write_frame` + `commit` 发布整拍，读者 `read`/`snapshot_copy`
+- 写方 `write_frame` + `commit` 发布整拍，读者 `read`/`read_batch`
   拿到无撕裂的整版本（pin/epoch 协议，无锁）；
 - 点表定义 → 一次 `freeze` 定布局；或用生成器预计算成 `const` 表
   `freeze_static` 装入（MCU：表落 flash、构建期零 malloc）。

@@ -9,7 +9,7 @@
  * @section sec_conc 并发契约（spec 02 §4）
  *  - create/register/freeze/deactivate/destroy : 生命周期线程（外部串行）
  *  - write_frame/write_packed/replace_packed/commit : 宿主线程（外部串行）
- *  - read/snapshot_copy/lookup                 : 任意线程（RUN 态）
+ *  - read/read_batch/lookup                    : 任意线程（RUN 态）
  *
  * @section sec_err 错误模型（spec 02 §7）
  *  全部 API 返回 sdbus_status_t（构建函数以 NULL 表示失败）；校验类
@@ -372,7 +372,7 @@ typedef struct {
     sdbus_domain_t dom;
     sdbus_read_req_t req;
     sdbus_read_meta_t* meta;
-} sdbus_snapshot_ent_t;
+} sdbus_read_batch_ent_t;
 
 /**
  * @brief  活值读：pin 当前发布版本读出指定域（值/ts/quality）。
@@ -398,8 +398,8 @@ sdbus_status_t    sdbus_read(sdbus_t* bus, sdbus_domain_t dom,
  *         先校验全部请求，一次 pin/copy/unpin；返回后不持有历史版本。
  *         任意线程调用，destroy 前必须停止所有 API 调用。
  */
-sdbus_status_t    sdbus_snapshot_copy(sdbus_t* bus, sdbus_snapshot_ent_t* ents,
-                                      size_t n, sdbus_version_t* version);
+sdbus_status_t    sdbus_read_batch(sdbus_t* bus, sdbus_read_batch_ent_t* ents,
+                                   size_t n, sdbus_version_t* version);
 
 #ifdef __cplusplus
 } /* extern "C" */

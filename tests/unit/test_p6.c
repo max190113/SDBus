@@ -329,16 +329,16 @@ int main(void)
     CHECK(pm.delivered == 1 && sv[0] == 1, "F poll due");  /* 到期交付 */
 
     /* 批量快照守卫与成功路径 */
-    sdbus_snapshot_ent_t se = { .dom = dmono,
+    sdbus_read_batch_ent_t se = { .dom = dmono,
         .req = { .value_buf = rv, .value_cap = sizeof rv,
                  .ts_buf = rts, .quality_buf = rq }, .meta = &rm };
-    CHECK(sdbus_snapshot_copy(NULL, &se, 1, NULL) == SDBUS_E_INVAL, "F snap null");
-    CHECK(sdbus_snapshot_copy(wb, &se, 1, NULL) == SDBUS_OK, "F snap ok");
+    CHECK(sdbus_read_batch(NULL, &se, 1, NULL) == SDBUS_E_INVAL, "F snap null");
+    CHECK(sdbus_read_batch(wb, &se, 1, NULL) == SDBUS_OK, "F snap ok");
     CHECK(rm.version.seq >= 1 && rv[0] == 1, "F snap vals");
     se.req.value_buf = NULL;
-    CHECK(sdbus_snapshot_copy(wb, &se, 1, NULL) == SDBUS_E_INVAL, "F snap buf");
+    CHECK(sdbus_read_batch(wb, &se, 1, NULL) == SDBUS_E_INVAL, "F snap buf");
     se.req.value_buf = rv; se.req.value_cap = 4;
-    CHECK(sdbus_snapshot_copy(wb, &se, 1, NULL) == SDBUS_E_INVAL, "F snap cap");
+    CHECK(sdbus_read_batch(wb, &se, 1, NULL) == SDBUS_E_INVAL, "F snap cap");
 
     /* 关闭前的统计值可读。 */
     sdbus_get_stats(wb, NULL);
@@ -351,7 +351,7 @@ int main(void)
     CHECK(sdbus_poll_copy(wb, &sub, &pe, 1, &pm) == SDBUS_E_NOTRUN,
           "F poll dead");
     se.req.value_cap = sizeof rv;
-    CHECK(sdbus_snapshot_copy(wb, &se, 1, NULL) == SDBUS_E_NOTRUN,
+    CHECK(sdbus_read_batch(wb, &se, 1, NULL) == SDBUS_E_NOTRUN,
           "F snapshot after deactivate");
     CHECK(sdbus_freeze(wb) == SDBUS_E_NOTBUILD, "F cannot refreeze");
     CHECK(sdbus_validate(wb) == SDBUS_OK, "F validate dead");
@@ -515,8 +515,8 @@ int main(void)
         uint32_t xv = 0;
         sdbus_read_req_t xr = { .value_buf = &xv, .value_cap = sizeof xv };
         sdbus_read_meta_t xm;
-        sdbus_snapshot_ent_t xe = { .dom = xd0, .req = xr, .meta = &xm };
-        CHECK(sdbus_snapshot_copy(xb, &xe, 1, NULL) == SDBUS_E_NOTRUN,
+        sdbus_read_batch_ent_t xe = { .dom = xd0, .req = xr, .meta = &xm };
+        CHECK(sdbus_read_batch(xb, &xe, 1, NULL) == SDBUS_E_NOTRUN,
               "J5 dead snapshot rejected");
         sdbus_destroy(xb);
     }

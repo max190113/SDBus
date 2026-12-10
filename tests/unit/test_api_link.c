@@ -57,7 +57,7 @@ int main(void)
           == SDBUS_E_INVAL, "replace_packed(NULL)");
     CHECK(sdbus_commit(NULL) == SDBUS_E_INVAL, "commit(NULL)");
     CHECK(sdbus_read(NULL, NULL, NULL, NULL) == SDBUS_E_INVAL, "read(NULL)");
-    CHECK(sdbus_snapshot_copy(NULL, NULL, 0, NULL) == SDBUS_E_INVAL, "snapshot_copy(NULL)");
+    CHECK(sdbus_read_batch(NULL, NULL, 0, NULL) == SDBUS_E_INVAL, "read_batch(NULL)");
     CHECK(sdbus_sub_init(NULL, NULL, NULL, SDBUS_SUB_UPDATES, 0)
           == SDBUS_E_INVAL, "sub_init(NULL)");
     CHECK(sdbus_poll_copy(NULL, NULL, NULL, 0, NULL) == SDBUS_E_INVAL, "poll_copy(NULL)");
@@ -133,11 +133,11 @@ int main(void)
           "read freshness");
 
     /* 快照批量复制 */
-    sdbus_snapshot_ent_t se = { .dom = dom, .req = req, .meta = &meta };
+    sdbus_read_batch_ent_t se = { .dom = dom, .req = req, .meta = &meta };
     sdbus_version_t version;
-    CHECK(sdbus_snapshot_copy(b, &se, 1, &version) == SDBUS_OK
+    CHECK(sdbus_read_batch(b, &se, 1, &version) == SDBUS_OK
           && v[0] == 100 && v[1] == 200 && meta.version.seq == 2
-          && version.seq == 2, "snapshot_copy");
+          && version.seq == 2, "read_batch");
 
     /* 订阅：view 交付一次 → copy 追平（无新版不再交付） */
     g_view_cb_calls = 0;

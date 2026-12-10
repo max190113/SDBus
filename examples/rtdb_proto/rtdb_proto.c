@@ -86,11 +86,11 @@ static int reader_check(sdbus_t* bus, uint32_t* last_k)
     /* cellpack：两 U16 必须同为拍标签 k；power：两 F32 必须半价关系
      * —— 撕裂版本会把不同拍的数据混进同一份快照，当场失配 */
     uint16_t cell[2]; float pwr[2];
-    sdbus_snapshot_ent_t ents[] = {
+    sdbus_read_batch_ent_t ents[] = {
         { .dom = d_cell, .req = { .value_buf = cell, .value_cap = sizeof cell } },
         { .dom = d_pwr, .req = { .value_buf = pwr, .value_cap = sizeof pwr } },
     };
-    if (sdbus_snapshot_copy(bus, ents, 2, NULL)) return __LINE__;
+    if (sdbus_read_batch(bus, ents, 2, NULL)) return __LINE__;
     if (cell[0] != cell[1] || pwr[0] != (float)cell[0] ||
         pwr[1] * 2.0f != pwr[0]) return __LINE__;
     if (cell[0] < *last_k) return __LINE__;

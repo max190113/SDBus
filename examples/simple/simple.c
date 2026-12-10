@@ -135,9 +135,9 @@ int main(void)
     sdbus_read_req_t rq = { .value_buf = v, .value_cap = sizeof v,
                             .ts_buf = ts, .quality_buf = q };
     sdbus_read_meta_t m;
-    sdbus_snapshot_ent_t ent = { .dom = cell, .req = rq, .meta = &m };
+    sdbus_read_batch_ent_t ent = { .dom = cell, .req = rq, .meta = &m };
     sdbus_version_t version;
-    if (sdbus_snapshot_copy(bus, &ent, 1, &version) != SDBUS_OK) return 1;
+    if (sdbus_read_batch(bus, &ent, 1, &version) != SDBUS_OK) return 1;
     printf("snapshot : seq=%llu volt=%u (copied at tick 10)\n",
            (unsigned long long)version.seq, v[0]);
     for (uint16_t k = 11; k <= 20; k++) {
