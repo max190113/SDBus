@@ -314,5 +314,7 @@ sdbus_status_t sdbus_commit(sdbus_t* bus)
     /* 6. 清本拍 dirty */
     for (size_t i = 0; i < bus->n_domains; i++) bus->dirty[i] = 0;
     sdbus_a_fetch_add_rlx64(&bus->n_commits, 1);  /* 任意线程观测 */
+    if (bus->commit_hook)
+        bus->commit_hook(s, bus->commit_hook_udata);
     return SDBUS_OK;
 }

@@ -311,9 +311,13 @@ read(bus,dom,req,meta):    b=pin → 值区/ts[]/quality[] 拷入调用方缓冲
 ## 6. 完整 API 清单
 
 ```c
+typedef void (*sdbus_commit_hook_fn)(uint64_t seq, void* udata);
+
 /* 生命周期与状态机 */
 sdbus_t*       sdbus_create(const sdbus_config_t* cfg);   /* pool_n/名字上限等 */
 void           sdbus_destroy(sdbus_t*);
+/* BUILD 期设置；成功发布后在提交线程同步通知，通知可合并，不是事件队列。 */
+sdbus_status_t sdbus_set_commit_hook(sdbus_t*, sdbus_commit_hook_fn, void*);
 sdbus_status_t sdbus_freeze(sdbus_t*);          /* BUILD→RUN */
 sdbus_status_t sdbus_deactivate(sdbus_t*);      /* RUN→DEAD；不释放资源 */
 

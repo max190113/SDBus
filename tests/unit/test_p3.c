@@ -20,10 +20,12 @@ static const sdbus_point_desc_t k_pwr[] = {
     { "pack_p", SDBUS_T_F32 }, { "pack_i", SDBUS_T_F32 },
 };
 
-static sdbus_t* build_std(uint32_t pool_n)
+static sdbus_t* build_std_with_hook(uint32_t pool_n,
+                                    sdbus_commit_hook_fn hook, void* udata)
 {
     sdbus_t* b = sdbus_create(&(sdbus_config_t){ .pool_n = pool_n });
     if (!b) return NULL;
+    if (sdbus_set_commit_hook(b, hook, udata) != SDBUS_OK) return NULL;
     sdbus_domain_t d0 = sdbus_register_domain(b,
         &(sdbus_domain_desc_t){ .name = "cellpack" });
     sdbus_domain_t d1 = sdbus_register_domain(b,
@@ -33,6 +35,17 @@ static sdbus_t* build_std(uint32_t pool_n)
     if (sdbus_register_points(b, d1, k_pwr, 2)) return NULL;
     if (sdbus_freeze(b) != SDBUS_OK) return NULL;
     return b;
+}
+
+static sdbus_t* build_std(uint32_t pool_n)
+{
+    return build_std_with_hook(pool_n, NULL, NULL);
+}
+
+static void count_commit_hook(uint64_t seq, void* udata)
+{
+    uint64_t* last_seq = (uint64_t*)udata;
+    *last_seq = seq;
 }
 
 static sdbus_domain_t dom_at(sdbus_t* b, const char* n)
@@ -116,23 +129,29 @@ static void t_stats(void)
     CHECK(st.pinned == 0 && st.pinned_gap == 0, "stats gap cleared after unref");
 
     /* busy：pool=3 + 持快照到唯一空隙耗尽 → E_BUSY 计数 */
-    sdbus_t* b3 = build_std(3);
+    uint64_t hook_seq = 0;
+    sdbus_t* b3 = build_std_with_hook(3, count_commit_hook, &hook_seq);
     sdbus_domain_t c3 = dom_at(b3, "cellpack");
     sdbus_wr_ent_t e3 = ent_u16(0, 5);
     CHECK(sdbus_write_frame(b3, c3, &e3, 1) == SDBUS_OK, "busy w1");
     CHECK(sdbus_commit(b3) == SDBUS_OK, "busy c1");
+    CHECK(hook_seq == 1, "hook notified successful commit before busy");
     sdbuf_t* s3 = sdbus_core_pin(b3, &retries);
     CHECK(s3 != NULL, "busy pin");
     CHECK(sdbus_write_frame(b3, c3, &e3, 1) == SDBUS_OK, "busy w2");
     CHECK(sdbus_commit(b3) == SDBUS_OK, "busy c2 spare");
+    CHECK(hook_seq == 2, "hook notified second successful commit");
     CHECK(sdbus_write_frame(b3, c3, &e3, 1) == SDBUS_OK, "busy w3");
     CHECK(sdbus_commit(b3) == SDBUS_E_BUSY, "busy exhausted");
+    CHECK(hook_seq == 2, "E_BUSY does not notify");
     CHECK(sdbus_write_frame(b3, c3, &e3, 1) == SDBUS_OK, "busy w4");
     CHECK(sdbus_commit(b3) == SDBUS_E_BUSY, "busy still exhausted");
+    CHECK(hook_seq == 2, "repeated E_BUSY does not notify");
     sdbus_get_stats(b3, &st);
     CHECK(st.busy >= 2, "stats busy count");
     sdbus_core_unpin(s3);
     CHECK(sdbus_commit(b3) == SDBUS_OK, "busy resume");
+    CHECK(hook_seq == 3, "hook resumes after successful commit");
     sdbus_destroy(b3);
     sdbus_destroy(b);
 }

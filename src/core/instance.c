@@ -41,6 +41,17 @@ sdbus_t* sdbus_create(const sdbus_config_t* cfg)
     return bus;
 }
 
+sdbus_status_t sdbus_set_commit_hook(sdbus_t* bus,
+                                     sdbus_commit_hook_fn fn, void* udata)
+{
+    if (!bus || bus->magic != SDBUS_BUS_MAGIC) return SDBUS_E_INVAL;
+    if (sdbus_a_load_acq32(&bus->state) != SDBUS_S_BUILD)
+        return SDBUS_E_NOTBUILD;
+    bus->commit_hook = fn;
+    bus->commit_hook_udata = fn ? udata : NULL;
+    return SDBUS_OK;
+}
+
 void sdbus_destroy(sdbus_t* bus)
 {
     /* destroy 前调用方必须停止所有 API 调用。 */

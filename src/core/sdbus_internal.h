@@ -162,6 +162,8 @@ struct sdbus_s {
     uint32_t           pool_n_cfg;      /* create 期定死 */
     sdbus_ts_unit_t    ts_unit;
     uint8_t            static_layout;  /* 静态 schema 的域表不由实例释放 */
+    sdbus_commit_hook_fn commit_hook;   /* BUILD 设置，freeze 后只读 */
+    void*              commit_hook_udata;
 
     size_t             n_domains;
     sdbus_domain_t     domains;         /* [n_domains] */

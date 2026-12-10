@@ -22,6 +22,16 @@
 
 static int g_view_cb_calls;
 static int g_view_cb_bad;
+static uint32_t g_commit_hook_calls;
+static uint64_t g_commit_hook_seq;
+static void commit_hook(uint64_t seq, void* udata)
+{
+    uint32_t* calls = (uint32_t*)udata;
+    (*calls)++;
+    g_commit_hook_calls++;
+    g_commit_hook_seq = seq;
+}
+
 static void view_cb(const sdbus_view_t* vw, void* udata)
 {
     (void)udata;
@@ -40,6 +50,8 @@ int main(void)
     CHECK(sdbus_create(&cfg_bad) == NULL, "create(pool_n<3)");
 
     CHECK(sdbus_freeze(NULL) == SDBUS_E_INVAL, "freeze(NULL)");
+    CHECK(sdbus_set_commit_hook(NULL, NULL, NULL) == SDBUS_E_INVAL,
+          "set_commit_hook(NULL)");
     CHECK(sdbus_deactivate(NULL) == SDBUS_E_INVAL, "deactivate(NULL)");
     CHECK(sdbus_register_domain(NULL, NULL) == NULL, "register_domain(NULL)");
     CHECK(sdbus_freeze_static(NULL, NULL) == SDBUS_E_INVAL, "freeze_static(NULL)");
@@ -76,6 +88,9 @@ int main(void)
     /* ---- L2: 最小 happy path 全链路 ---- */
     sdbus_t* b = sdbus_create(&(sdbus_config_t){ .pool_n = 3 });
     CHECK(b != NULL, "create");
+    uint32_t hook_calls = 0;
+    CHECK(sdbus_set_commit_hook(b, commit_hook, &hook_calls) == SDBUS_OK,
+          "set commit hook");
 
     sdbus_domain_t dom = sdbus_register_domain(
         b, &(sdbus_domain_desc_t){ .name = "link" });
@@ -85,6 +100,8 @@ int main(void)
     };
     CHECK(sdbus_register_points(b, dom, pts, 2) == SDBUS_OK, "register_points");
     CHECK(sdbus_freeze(b) == SDBUS_OK, "freeze");
+    CHECK(sdbus_set_commit_hook(b, NULL, NULL) == SDBUS_E_NOTBUILD,
+          "commit hook immutable after freeze");
 
     CHECK(sdbus_lookup_domain(b, "link") == dom, "lookup_domain hit");
     CHECK(sdbus_lookup_domain(b, "nope") == NULL, "lookup_domain miss");
@@ -113,6 +130,8 @@ int main(void)
     CHECK(sdbus_replace_packed(b, dom, whole, sizeof whole, 1, 1) == SDBUS_OK,
           "replace_packed");
     CHECK(sdbus_commit(b) == SDBUS_OK, "commit 1");
+    CHECK(hook_calls == 1 && g_commit_hook_calls == 1 &&
+          g_commit_hook_seq == 1, "hook sees first published version");
     sdbus_wr_ent_t e = { .index = 0, .type = SDBUS_T_U32,
                          .val.u32 = 100, .ts = 5, .quality = 3 };
     CHECK(sdbus_write_frame(b, dom, &e, 1) == SDBUS_OK, "write_frame");
@@ -120,6 +139,8 @@ int main(void)
     CHECK(sdbus_write_packed(b, dom, 1, 1, &one, sizeof one, 5, 3) == SDBUS_OK,
           "write_packed");
     CHECK(sdbus_commit(b) == SDBUS_OK, "commit 2");
+    CHECK(hook_calls == 2 && g_commit_hook_calls == 2 &&
+          g_commit_hook_seq == 2, "hook sees second published version");
 
     /* 活值读 */
     uint32_t v[2]; uint32_t ts[2]; uint8_t q[2];
@@ -163,6 +184,8 @@ int main(void)
     CHECK(t1 >= t0, "now monotonic");
 
     CHECK(sdbus_deactivate(b) == SDBUS_OK, "deactivate");
+    CHECK(sdbus_commit(b) == SDBUS_E_NOTRUN && hook_calls == 2,
+          "failed commit does not notify");
     sdbus_destroy(b);
     sdbus_destroy(NULL);                             /* 幂等 no-op 再验 */
 

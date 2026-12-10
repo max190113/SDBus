@@ -63,6 +63,12 @@ typedef enum {
 /** ts 旁挂（采集时刻）粒度。 */
 typedef enum { SDBUS_TS_US = 0, SDBUS_TS_MS } sdbus_ts_unit_t;
 
+/**
+ * 成功发布新版本后的同步通知回调。
+ * 回调运行在调用 sdbus_commit() 的线程中；seq 是已发布版本号。
+ */
+typedef void (*sdbus_commit_hook_fn)(uint64_t seq, void* udata);
+
 /* ---- 配置 ---- */
 
 /** 构建配置：sdbus_create() 传入，freeze 后不可变。 */
@@ -112,6 +118,20 @@ void           sdbus_destroy(sdbus_t* bus);
  * @note   动态模式在此步计算布局（值区/ts/quality 三段拼接）。
  */
 sdbus_status_t sdbus_freeze(sdbus_t* bus);
+
+/**
+ * @brief  配置成功提交通知回调（仅 BUILD 态）。
+ * @param  fn    回调；NULL 表示不配置通知。
+ * @param  udata 原样传给回调，须至少存活到 bus 销毁。
+ * @retval SDBUS_OK       配置成功
+ * @retval SDBUS_E_INVAL  bus 无效
+ * @retval SDBUS_E_NOTBUILD bus 不处于 BUILD 态
+ * @note   freeze 后不可更改。每次 sdbus_commit() 成功发布后同步调用，
+ *         失败提交不会通知；回调应快速、非阻塞，不得重入写入/提交 API。
+ *         通知可合并，消费者应读取最新快照，而非将其当作事件队列。
+ */
+sdbus_status_t sdbus_set_commit_hook(sdbus_t* bus,
+                                     sdbus_commit_hook_fn fn, void* udata);
 
 /**
  * @brief  RUN→DEAD：原子关闭实例；布局与池保留到 destroy。
