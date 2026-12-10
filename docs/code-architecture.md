@@ -11,7 +11,7 @@ flowchart LR
     W[写线程] -->|write_frame/packed/replace_packed| B[back 缓冲 staging]
     B -->|commit: gap-copy + 发布| F[front 缓冲 已发布]
     F -->|core_pin epoch 双校验| R[读者 N 个]
-    F -->|snapshot_ref 长持| S[快照]
+    F -->|snapshot_copy 批量复制| S[快照]
     F -->|poll_copy/poll_view| SB[订阅者]
 ```
 
@@ -163,11 +163,10 @@ flowchart LR
 
 ## 7. 必读协议四：快照与 deactivate（`reader.c` + `instance.c`）
 
-- `snapshot_ref` = pin 当前 front 并**长持**：不占候选池（ref>0 的块 commit 自动排除），
-  池尽压力体现在写端 E_BUSY；
-- deactivate（§7a）原子进入 DEAD，不释放布局、名字表或池；已 pin 的快照仍可读。
-- 实例只 freeze 一次；改变布局时创建新实例。destroy 前，宿主停止所有 API 调用并
-  unref 快照；destroy 负责最终释放。
+- `snapshot_copy` 校验所有请求后一次 pin，从同一版本复制多个域再 unpin；
+  不分配、不返回历史版本句柄。在飞读者仍可能导致写端 E_BUSY。
+- deactivate 原子进入 DEAD，不释放布局、名字表或池；已在飞读取可完成。
+- 实例只 freeze 一次；改变布局时创建新实例。destroy 前停止所有 API 调用。
 
 ## 8. 状态机与构建期（`instance.c` + `builder.c`）
 

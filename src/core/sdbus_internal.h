@@ -142,14 +142,6 @@ static inline void sdbuf_ts_set(sdbuf_t* b, size_t data_size,
              + sizeof v * (n_domains + dom_id), &v, sizeof v);
 }
 
-/* ---- 快照句柄（spec 02 §5.5；跨拍长持有） ---- */
-#define SDBUS_SNAP_MAGIC UINT32_C(0x534E4150)  /* 'SNAP' */
-struct sdbus_snapshot_s {
-    uint32_t magic;
-    sdbus_t* bus;
-    sdbuf_t* buf;
-};
-
 /* ---- 实例（spec 02 §3.4） ---- */
 struct sdbus_s {
     uint32_t           magic;

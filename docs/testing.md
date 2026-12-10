@@ -3,13 +3,17 @@
 ## 构建
 
 ```sh
-cmake -B build && cmake --build build      # C11, -Wall -Wextra -pedantic
+cmake -B build && cmake --build build      # C11 或 GNU99，-Wall -Wextra -pedantic
 ```
 
 要求 CMake ≥ 3.16。源码中的 `include/sdbus/sdbus_cfg.h` 提供默认配置；
 CMake 将本次配置生成到 `build/generated/sdbus/sdbus_build_cfg.h`，
 经 `sdbus` target 传播给应用。应用不应私自覆盖影响 ABI 的宏。
 非 CMake 工程可在全部编译单元中统一指定 `SDBUS_CONFIG_HEADER`。
+未指定 `CMAKE_C_STANDARD` 时优先使用 C11 原子；不可用时自动回退
+GNU99 与 GNU `__atomic` 内建操作。显式指定标准不会被自动覆盖。
+不支持 C11 原子的旧编译器应使用 `-DBUILD_TESTING=OFF` 构建产品库；
+并发测试源码本身依赖 C11 原子。
 
 `-DBUILD_TESTING=OFF` 只构建库，适用于产品工程。测试开启时，
 静态 schema 配置只运行静态路径测试，不运行依赖动态注册的用例。
@@ -81,6 +85,7 @@ scripts/run_tsan.sh . build
 ```
 
 原理与局限见脚本头注释（源码直编保证插桩；T16 守卫原因）。
+找不到 `CC_TSAN` 指定的编译器时，CTest 将该测试标记为跳过，而非通过。
 
 ## 体积对比（scripts/size_check.sh）
 

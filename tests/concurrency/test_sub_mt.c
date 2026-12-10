@@ -24,6 +24,7 @@
 
 static _Atomic int g_fail = 0;
 static _Atomic int g_done = 0;
+static _Atomic int g_ready = 0;
 
 #define CHECK(cond, msg) do { \
     if (!(cond)) { printf("FAIL: %s (line %d)\n", msg, __LINE__); \
@@ -105,6 +106,7 @@ static void* view_thr(void* p)
         atomic_fetch_add(&g_fail, 1);
         return NULL;
     }
+    atomic_fetch_add(&g_ready, 1);
     while (!atomic_load(&g_done) && atomic_load(&g_fail) == 0) {
         sdbus_poll_meta_t pm;
         if (sdbus_poll_view(rd->bus, &sub, view_cb, rd, &pm) != SDBUS_OK) {
@@ -149,6 +151,7 @@ static void* copy_thr(void* p)
         atomic_fetch_add(&g_fail, 1);
         return NULL;
     }
+    atomic_fetch_add(&g_ready, 1);
     while (!atomic_load(&g_done) && atomic_load(&g_fail) == 0) {
         uint16_t v[NCAN]; uint32_t ts[NCAN]; uint8_t q[NCAN];
         sdbus_poll_ent_t ent = {
@@ -204,16 +207,24 @@ int main(void)
 
     pthread_t th[NREAD];
     rd_t rd[NREAD];
-    for (int i = 0; i < NVIEW; i++) {
-        rd[i] = (rd_t){ .idx = i, .bus = b, .dom = can, .last_seq = 0 };
-        CHECK(pthread_create(&th[i], NULL, view_thr, &rd[i]) == 0,
-              "spawn view");
+    int spawned = 0;
+    for (int i = 0; i < NREAD; i++) {
+        rd[i] = (rd_t){ .idx = i < NVIEW ? i : i - NVIEW,
+                        .bus = b, .dom = can, .last_seq = 0 };
+        if (pthread_create(&th[i], NULL, i < NVIEW ? view_thr : copy_thr,
+                           &rd[i]) != 0) {
+            CHECK(0, "spawn reader");
+            break;
+        }
+        spawned++;
     }
-    for (int i = 0; i < NCOPY; i++) {
-        int k = NVIEW + i;
-        rd[k] = (rd_t){ .idx = i, .bus = b, .dom = can, .last_seq = 0 };
-        CHECK(pthread_create(&th[k], NULL, copy_thr, &rd[k]) == 0,
-              "spawn copy");
+    while (atomic_load(&g_ready) != NREAD && !atomic_load(&g_fail))
+        sched_yield();
+    if (atomic_load(&g_fail)) {
+        atomic_store(&g_done, 1);
+        for (int i = 0; i < spawned; i++) pthread_join(th[i], NULL);
+        sdbus_destroy(b);
+        return 1;
     }
 
     /* 写者：主线程串行推进（与产品形态一致）。seq 规则：freeze 后

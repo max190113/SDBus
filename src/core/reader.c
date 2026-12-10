@@ -1,6 +1,5 @@
 /* SDBus Core — 读路径（spec 02 §5.2/§5.4/§5.5，P2）
- * pin 双重校验协议（front/epoch），read 与 snapshot_ref 共用；
- * read 瞬态 pin 拷出即 unpin，snapshot 族 pin 跨拍长持有。 */
+ * pin 双重校验协议（front/epoch）；读与批量快照均在调用内 unpin。 */
 #include "sdbus_internal.h"
 #include <string.h>
 
@@ -41,7 +40,7 @@ void sdbus_core_unpin(sdbuf_t* b)
     sdbus_a_fetch_sub_rel32(&b->refcnt, 1);
 }
 
-/* 从已 pin 的 buffer 拷出（read 与 snapshot_read 共用） */
+/* 从已 pin 的 buffer 拷出。 */
 sdbus_status_t sdbus_core_copy_out(const sdbus_t* bus,
                                    const sdbus_domain_t dom,
                                    const sdbuf_t* b,
@@ -58,7 +57,7 @@ sdbus_status_t sdbus_core_copy_out(const sdbus_t* bus,
                dom->n_points);
 
     if (meta) {
-        /* 版本化新鲜度：布局在首次 freeze 后不变，旧快照可安全读取。 */
+        /* 版本化新鲜度与值来自同一版本。 */
         meta->version.seq       = sdbus_a_load_rlx64(&b->seq);
         meta->version.commit_ts = b->commit_ts;
         meta->last_dirty  = sdbuf_dseq_get(b, bus->data_size, dom->id);
@@ -90,46 +89,32 @@ sdbus_status_t sdbus_read(sdbus_t* bus, sdbus_domain_t dom,
     return rc;
 }
 
-/* ---- snapshot 族：pin 跨拍长持有（§5.5） ---- */
-sdbus_snapshot_t* sdbus_snapshot_ref(sdbus_t* bus)
+/* 所有请求先校验，一次 pin 后复制全部域。 */
+sdbus_status_t sdbus_snapshot_copy(sdbus_t* bus, sdbus_snapshot_ent_t* ents,
+                                   size_t n, sdbus_version_t* version)
 {
-    if (!bus || bus->magic != SDBUS_BUS_MAGIC ||
-        sdbus_a_load_acq32(&bus->state) != SDBUS_S_RUN) return NULL;
-
+    if (!bus || bus->magic != SDBUS_BUS_MAGIC) return SDBUS_E_INVAL;
+    if (sdbus_a_load_acq32(&bus->state) != SDBUS_S_RUN) return SDBUS_E_NOTRUN;
+    if (n && !ents) return SDBUS_E_INVAL;
+    for (size_t i = 0; i < n; i++) {
+        sdbus_domain_t dom = ents[i].dom;
+        sdbus_status_t rc = sdbus_domain_check(bus, dom, SDBUS_S_RUN);
+        if (rc) return rc;
+        if (!ents[i].req.value_buf ||
+            ents[i].req.value_cap < dom->region.value_size)
+            return SDBUS_E_INVAL;
+    }
     uint32_t retries = 0;
     sdbuf_t* b = sdbus_core_pin(bus, &retries);
-    if (!b) return NULL;               /* §7a：pin 期间被 deactivate */
-
-    sdbus_snapshot_t* snap =
-        (sdbus_snapshot_t*)sdbus_plat_alloc(sizeof *snap, 0);
-    if (!snap) { sdbus_core_unpin(b); return NULL; }  /* alloc 失败含首试即败 */
-    snap->magic = SDBUS_SNAP_MAGIC;
-    snap->bus   = bus;
-    snap->buf   = b;
-    return snap;
-}
-
-sdbus_status_t sdbus_snapshot_read(const sdbus_snapshot_t* snap,
-                                   sdbus_domain_t dom,
-                                   sdbus_read_req_t* req,
-                                   sdbus_read_meta_t* meta)
-{
-    /* magic 校验自身即防野指针值/已 unref 的 snap（T8 同型） */
-    if (!snap || snap->magic != SDBUS_SNAP_MAGIC) return SDBUS_E_INVAL;
-    /* 布局在 deactivate 后保持不变；snapshot 在 unref 前仍可读。 */
-    sdbus_status_t rc = sdbus_domain_check(snap->bus, dom, SDBUS_STATE_ANY);
-    if (rc) return rc;
-    if (dom->id >= snap->bus->n_domains) return SDBUS_E_INVAL;
-    if (!req || !req->value_buf ||
-        req->value_cap < dom->region.value_size) return SDBUS_E_INVAL;
-
-    return sdbus_core_copy_out(snap->bus, dom, snap->buf, req, meta);
-}
-
-void sdbus_snapshot_unref(sdbus_snapshot_t* snap)
-{
-    if (!snap || snap->magic != SDBUS_SNAP_MAGIC) return;
-    snap->magic = 0;          /* 双 unref 二次进入时 magic 失配被挡 */
-    sdbus_core_unpin(snap->buf);
-    sdbus_plat_free(snap);
+    if (!b) return SDBUS_E_NOTRUN;
+    for (size_t i = 0; i < n; i++) {
+        sdbus_core_copy_out(bus, ents[i].dom, b, &ents[i].req, ents[i].meta);
+        if (ents[i].meta) ents[i].meta->was_retried = retries;
+    }
+    if (version) {
+        version->seq = sdbus_a_load_rlx64(&b->seq);
+        version->commit_ts = b->commit_ts;
+    }
+    sdbus_core_unpin(b);
+    return SDBUS_OK;
 }

@@ -17,8 +17,8 @@ BUILD → freeze() → RUN → deactivate() → DEAD
 - BUILD：注册域 / 信号 / 布局策略，数据结构可动态构建。
 - freeze()：生成运行期只读结构（名字表 / 布局 / 元数据），此后不可变。
 - RUN：实时读写路径，全部使用 handle；运行期只读查询接口可用。
-- deactivate()：关闭实例并进入 DEAD；不释放池，已 pin 的 snapshot 仍可读。
-- DEAD：不可重新 freeze 或修改布局；释放所有 snapshot 并停止 API 调用后 destroy。
+- deactivate()：关闭实例并进入 DEAD；不释放池，在飞读取可完成。
+- DEAD：不可重新 freeze 或修改布局；停止所有 API 调用后 destroy。
 - 布局变化通过创建新实例完成；需要切换时由上层协调新旧实例，不在原实例复用池。
 
 静态头文件注册与 YAML + 代码生成两种配置方式均产出同一 BUILD 入口，
@@ -75,24 +75,16 @@ sdbus_status_t sdbus_commit(sdbus_t*);   /* 后台buffer→原子切前台，一
 主路径（拷贝式，安全默认）：
 
 ```c
-sdbus_status_t sdbus_read(sdbus_t*, sdbus_domain_t, void* dst,
-                          size_t cap, sdbus_read_meta_t* meta);
+sdbus_status_t sdbus_read(sdbus_t*, sdbus_domain_t,
+                          sdbus_read_req_t*, sdbus_read_meta_t*);
+sdbus_status_t sdbus_snapshot_copy(sdbus_t*, sdbus_snapshot_ent_t*,
+                                   size_t n, sdbus_version_t*);
 ```
 
-- 内部实现：pin → copy → unpin，单次调用内完成；
-- 返回即与库解耦（数据归调用方所有），不存在借用窗口；
-- 读请求不进入写路径，多读者并行。
-
-可选借用（跨窗口长持有，即「引用计数版本」可选模块）：
-
-```c
-sdbus_snapshot_t* sdbus_domain_ref(sdbus_t*, sdbus_domain_t);
-void              sdbus_snapshot_unref(sdbus_snapshot_t*);
-```
-
-- 持有期间该版本保证不被后台覆盖；供比对 / 审计等需长持旧版本的场景；
-- 调用方必须配对 unref；漏 unref = buffer 泄漏，提前 unref 后访问 = 未定义行为；
-- 两个 API 共享同一 refcount 协议，区别仅在于 unpin 由谁调用。
+- 单域读取和多域快照均在一次调用内 pin → copy → unpin，无堆分配；
+- 快照先校验全部请求，从同一版本复制值及可选 ts、quality 和域元数据，
+  返回共同版本身份；参数非法不修改输出，空批次可只取版本；
+- 返回后数据归调用方所有，不提供跨调用持有历史版本的句柄。
 
 ## 7. 写路径
 
@@ -106,7 +98,7 @@ void              sdbus_snapshot_unref(sdbus_snapshot_t*);
 
 - mmap 直读属于 Linux 多进程部署形态的旁路路径：消费者自 mmap，
   按公开的内存布局 + ptr+seq 原子编码契约做一致性校验（seqlock 语义）。
-- Core 不提供、不感知该路径；Core API（read/ref）为唯一进程内契约。
+- Core 不提供、不感知该路径；Core API（read/snapshot_copy）为唯一进程内契约。
 
 ## 9. 观测接口（预留）
 

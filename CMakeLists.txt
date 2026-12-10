@@ -4,27 +4,25 @@ project(sdbus C)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 if (NOT DEFINED CMAKE_C_STANDARD)
     set(CMAKE_C_STANDARD 11)
-    if (CMAKE_SYSTEM_NAME STREQUAL "Generic")
-        # Some embedded GCC releases accept -std=gnu11 but lack stdatomic.h.
-        if (c_std_11 IN_LIST CMAKE_C_COMPILE_FEATURES)
-            include(CheckCSourceCompiles)
-            check_c_source_compiles([=[
-                #include <stdint.h>
-                #include <stdatomic.h>
-                #ifdef __STDC_NO_ATOMICS__
-                #error C11 atomics unavailable
-                #endif
-                int main(void) {
-                    _Atomic uint32_t value;
-                    atomic_init(&value, 0);
-                    return atomic_load_explicit(&value, memory_order_relaxed) != 0;
-                }
-            ]=] SDBUS_HAS_C11_ATOMICS)
-        endif()
-        if (NOT SDBUS_HAS_C11_ATOMICS)
-            set(CMAKE_C_STANDARD 99)
-            message(STATUS "C11 atomics unavailable; using GNU99 for SDBus")
-        endif()
+    # Older compilers may accept GNU11 without providing C11 atomics.
+    if (c_std_11 IN_LIST CMAKE_C_COMPILE_FEATURES)
+        include(CheckCSourceCompiles)
+        check_c_source_compiles([=[
+            #include <stdint.h>
+            #include <stdatomic.h>
+            #ifdef __STDC_NO_ATOMICS__
+            #error C11 atomics unavailable
+            #endif
+            int main(void) {
+                _Atomic uint32_t value;
+                atomic_init(&value, 0);
+                return atomic_load_explicit(&value, memory_order_relaxed) != 0;
+            }
+        ]=] SDBUS_HAS_C11_ATOMICS)
+    endif()
+    if (NOT SDBUS_HAS_C11_ATOMICS)
+        set(CMAKE_C_STANDARD 99)
+        message(STATUS "C11 atomics unavailable; using GNU99 for SDBus")
     endif()
 endif()
 
@@ -143,6 +141,7 @@ if (NOT SDBUS_CFG_STATIC_SCHEMA AND NOT CMAKE_SYSTEM_NAME STREQUAL "Generic")
     add_test(NAME p2_tsan
         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_tsan.sh
                 ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
+    set_tests_properties(p2_tsan PROPERTIES SKIP_RETURN_CODE 77)
     sdbus_add_test(test_sub tests/unit/test_sub.c 0 "${SDBUS_TEST_SAN}")
     sdbus_add_test(test_sub_mt tests/concurrency/test_sub_mt.c 0 "${SDBUS_TEST_SAN}")
     sdbus_add_test(test_stats_race tests/concurrency/test_stats_race.c 0 "${SDBUS_TEST_SAN}")

@@ -102,7 +102,7 @@ void sdbus_get_stats(sdbus_t* bus, sdbus_stats_t* out)
      * 「读到 refcnt>0 后持有者可能已 unpin、写者可能已把该 buffer
      * 选作新 back 并覆写 seq」—— TOCTOU 窗口，故 seq 为共享原子，
      * 此处 rlx 读；读到旧值/新值都只是瞬时噪声，min 语义不变；
-     * gap 持续单调增长 = 忘 unref 的泄漏信号 */
+     * gap 持续单调增长可能表示在飞读取或回调太慢 */
     int have_pin = 0; uint64_t min_pin = 0;
     for (uint32_t i = 0; i < bus->pool_n_cfg; i++) {
         sdbuf_t* p = bus->pool[i];

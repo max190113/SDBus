@@ -122,7 +122,7 @@ sequenceDiagram
     end
 ```
 
-### 3.2 读者 pin（任意线程；read / snapshot_ref 共用，含重试路径）
+### 3.2 读者 pin（任意线程；read / snapshot_copy 共用，含重试路径）
 
 ```mermaid
 sequenceDiagram
@@ -139,13 +139,7 @@ sequenceDiagram
         R->>FT: 重新 load → 新版本
     else 双重校验通过
         R->>B: 安全读值区/ts/quality（unpin 前保证不被改写）
-        opt read（瞬态）
-            R->>B: 拷入调用方缓冲后 refcnt −1
-        end
-        opt snapshot_ref（跨拍持有）
-            R->>B: 保持 pin，返回 {b, meta}
-            Note over R: 后续 unref 时才 −1
-        end
+        R->>B: 一次复制一个或多个域后 refcnt −1
     end
 ```
 
@@ -160,10 +154,10 @@ sequenceDiagram
     H->>S: create → BUILD
     H->>S: register_domain / register_points ×N
     H->>S: freeze（发布 seq=0 全零初始版本）→ RUN
-    R->>S: snapshot_ref → pin buffer c（跨拍持有）
+    R->>S: snapshot_copy → 校验并 pin 当前版本
     H->>S: deactivate → DEAD（不再接受新运行操作）
-    Note over S: c 仍被 pin → 布局和池保持不变，snapshot 仍可读
-    R->>S: snapshot_read(c) / snapshot_unref
+    Note over S: 已在飞的复制可完成，池保留到 destroy
+    R->>S: 复制所有域并 unpin 后返回
     H->>S: 停止其他 API 调用并 destroy（debug 断言全部 pins==0）
     H->>H: 布局变化时另建实例 B：BUILD → RUN
 ```
@@ -200,8 +194,8 @@ stateDiagram-v2
 | BUILD | register_domain / points | 配额未满、名字合法 | BUILD | 追加描述；违者 EINVAL / ENAMETOOLONG |
 | BUILD | freeze | — | RUN | 布局计算、构建名字表、池清零、发布 seq=0 初始版 |
 | RUN | write_frame / commit | 宿主串行契约 | RUN | §3.1 时序；池尽 E_BUSY |
-| RUN | read / snapshot_ref 等 | — | RUN | pin 协议；BUILD 早期调用者此处不可能 |
-| BUILD | read / snapshot_ref | — | BUILD | 返回 ENOTRUN（§7a 一致错误路径） |
+| RUN | read / snapshot_copy 等 | — | RUN | pin 协议；BUILD 早期调用者此处不可能 |
+| BUILD | read / snapshot_copy | — | BUILD | 返回 ENOTRUN（§7a 一致错误路径） |
 | RUN | deactivate | — | DEAD | 禁止新运行操作；布局、名字表和池保留 |
 | BUILD/RUN/DEAD | destroy | 外部停止所有 API 调用；debug pins==0 | 已释放 | 释放池与实例；断言失败 → abort+诊断 |
 
@@ -227,14 +221,14 @@ stateDiagram-v2
 
 与图形学 swap-chain 的同构对照：FREE=可回收、BACK=离屏渲染中、
 FRONT=已上屏、GHOST=in-flight fence 未过。池尺寸公式
-`pool_n = 2 + 1 + H` 正是保证「FRONT + BACK + 1 瞬态 pin + H 长持有」
-不撞车的下界。
+池至少 3 块；多个在飞读者可能同时 pin 不同旧版本，需按并发量和
+调用时长配置池，池尽时 commit 返回 E_BUSY。
 
 ### 4.3 两个状态机的正交关系
 
 实例态（BUILD/RUN/DEAD）与 buffer 态（FREE/BACK/FRONT/GHOST）**相互独立**：
 deactivate 只关闭运行入口，不触碰 buffer 态——已 pin 的 buffer 停留
-GHOST，直到读者 unref；destroy 前宿主必须排空所有读者。
+GHOST，直到在飞读者 unpin；destroy 前宿主必须排空所有读者。
 
 ## 5. 内存布局（图示）
 

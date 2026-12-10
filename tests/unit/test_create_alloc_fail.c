@@ -59,6 +59,27 @@ int main(void)
     sdbus_destroy(bus);
     CHECK(free_calls == 2 && live_allocations == 0);
 
+    bus = sdbus_create(&cfg);
+    CHECK(bus != NULL);
+    sdbus_domain_t dom = sdbus_register_domain(bus,
+        &(sdbus_domain_desc_t){ .name = "values" });
+    const sdbus_point_desc_t point = { "value", SDBUS_T_U32 };
+    CHECK(dom && sdbus_register_points(bus, dom, &point, 1) == SDBUS_OK);
+    CHECK(sdbus_freeze(bus) == SDBUS_OK);
+    uint32_t value = 99;
+    sdbus_read_meta_t meta;
+    sdbus_version_t version;
+    sdbus_snapshot_ent_t ent = { .dom = dom,
+        .req = { .value_buf = &value, .value_cap = sizeof value }, .meta = &meta };
+    size_t before_alloc = alloc_calls, before_free = free_calls;
+    fail_on_call = alloc_calls + 1;
+    CHECK(sdbus_snapshot_copy(bus, &ent, 1, &version) == SDBUS_OK);
+    CHECK(value == 0 && version.seq == 0 && meta.version.seq == 0);
+    CHECK(sdbus_snapshot_copy(bus, NULL, 0, &version) == SDBUS_OK);
+    CHECK(alloc_calls == before_alloc && free_calls == before_free);
+    sdbus_destroy(bus);
+    CHECK(live_allocations == 0);
+
     puts("create allocation failure cleanup: PASS");
     return 0;
 }

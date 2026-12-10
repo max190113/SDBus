@@ -20,7 +20,7 @@ src/core/
   builder.c                  # 域注册、freeze（布局计算+名字表构建+池分配）
   nametab.c                  # freeze 期静态 hash 表（只读查询）
   datalink.c                 # write_frame / commit / 池管理
-  reader.c                   # pin 协议 / read / snapshot ref/unref
+  reader.c                   # pin 协议 / 单域与多域读取
   observe.c                  # stats / dump / validate
 src/platform/sdbus_plat.h    # 原子与屏障抽象（C11 stdatomic，无原子时口移植）
 tests/                       # 单测 + 压测，见 §10
@@ -74,7 +74,7 @@ struct sdbus_domain_s {          /* 定义藏 .c，公开为不完全类型 */
 
 ### 3.3 版本缓冲（整个数据集一个版本）
 
-版本粒度 = **全数据集**（这是「同一快照内所有测点来自同一窗口」的直接要求）。
+版本粒度 = **全数据集**；同一版本保证发布一致，不保证各测点采集时刻相同。
 每个 buffer = header + 全部域连续区段拼接。
 
 ```c
@@ -120,8 +120,7 @@ struct sdbus_s {
 | create / register_* / freeze / deactivate | 单线程（构建期外部同步） | 状态机构建段 |
 | write_frame / commit | **单线程或外部串行化** | 都操作 back，commit 发布 back，并发会撕裂快照 |
 | write_frame（不同域）×N 线程 | 允许 | 区段内存不相交（可选声明，v0 标注但压测覆盖） |
-| read / snapshot_ref | 任意线程（RUN 态） | pin 协议保护 |
-| snapshot_read / unref | 任意线程（持有 snapshot 时，包括 DEAD） | pin 保持该版本至 unref |
+| read / 多域批量读取 | 任意线程（RUN 态） | pin 协议保护 |
 | lookup / observe 族 | 任意线程（lookup 仅 RUN 态） | freeze 后布局与名字表不可变；销毁必须与全部 API 调用外部同步 |
 
 ## 5. 并发协议（本文核心）
@@ -162,12 +161,12 @@ freeze 初始化约定（正确性必需）：freeze 时全部池 buffer 整体�
 - lazy 语义：**连续更新的域**在 write 时顺手还原底版（摊入写路径）；
   **隔拍更新的域**由 commit 补拷兜底 → 发布版对全部域均为最新已提交值。
 - 补扫 O(n_domains)（几百域 ≈ µs），实际拷贝量只发生在稀疏更新场景。
-- 池大小：`pool_n = 2(前台+后台) + 1(回收槽) + H(并发长持有)`，
-  **H 可配置**（freeze），默认 pool_n=4（H=1）。**下界 = 3**：候选 back
+- 池大小：`pool_n = 2(前台+后台) + 1(回收槽) + H(并发持有旧版本的读者)`，
+  **  H 可配置**（freeze），默认 pool_n=4（H=1）。**下界 = 3**：候选 back
   必须同时排除 front 与 back，池不足 3 则永远没有可提交候选，`pool_n<3`
   在 freeze 期即返回 E_INVAL。
 
-### 5.2 读者 pin（read / snapshot_ref 共用）
+### 5.2 读者 pin（单域与多域读取共用）
 
 ```
 pin():
@@ -193,7 +192,7 @@ front==b 即与该 store 建立同步，测序其后的 epoch 读必然看到自
 ### 5.3 回收
 
 无显式回收动作：被 pin 的旧 front 因 refcnt>0 不会在 §5.1 步骤 4 被选中；
-unpin 到 0 后，下一次 commit 的池扫描自然取回。读路径零写共享内存
+读取结束后 unpin 到 0，下一次 commit 的池扫描自然取回。读路径零写共享内存
 （refcnt 除外），多读者完全并行。
 
 ### 5.4 正确性论证（两段）
@@ -233,23 +232,21 @@ epoch 仍按发布前递增、发布 release 的顺序校验，refcnt 减仍为 
 误判需要该窗口内发生 2³² 次发布（每次含 µs 级 commit），物理不可能，
 故 u32 足够且更友好于 32 位平台（64 位原子可能退化为锁）。
 
-### 5.5 read / snapshot 与新鲜度暴露
+### 5.5 单域与多域读取、新鲜度暴露
 
 ```
 read(bus,dom,req,meta):    b=pin → 值区/ts[]/quality[] 拷入调用方缓冲 → unpin
-snapshot_ref(bus):         b=pin → 返回 {b, meta}，调用方跨拍持有（合法）
-snapshot_read(snap,dom,..) 校验 magic → 直接读 b 对应区段（旧版本）
-snapshot_unref(snap):      unpin(b)
+批量读取(bus, requests):   先校验全部请求 → b=pin → 从同一版本拷出所有域 → unpin
 ```
 
 新鲜度硬需求落地：meta 携带 `commit_seq / commit_ts / 该域 last_dirty`，
 消费方可判定「本版本里哪些域是旧值、旧到第几拍」。
 
 **实现注记（版本化新鲜度）**：`last_dirty` 不能从实例的 `bus->last_dirty[]`
-读（那是**当前**拍，会让旧快照谎报新拍）。做法是在 buffer 的 data 尾部
+读（那是写者的当前状态，可能与读者 pin 的版本不一致）。做法是在 buffer 的 data 尾部
 追加 `uint64_t dseq[n_domains]` 与 `uint64_t last_update_ts[n_domains]`
 （§3.3）。commit 发布时复制前版的更新时间，并对本拍更新的域写入本版
-`commit_ts`；读侧从 pin 到的版本读取两者。于是旧快照也如实报告其版本内
+`commit_ts`；读侧从 pin 到的版本读取两者，报告该版本内
 各域的最后更新序号与时间。
 
 ### 5.6 多版本机制定位（业界对照）
@@ -300,13 +297,13 @@ snapshot_unref(snap):      unpin(b)
   table 的设计动机（避免读者登记争用共享缓存行）印证 O7 应前置。
 - **RocksDB**（seq 定可见性 + GetSnapshot 句柄钉序列号，compaction
   保持不低于最老快照）：机制同构 seq+refcnt；吸收其长尾教训的解法
-  ——快照年龄可观测而非更复杂回收器：“忘 unref → 永久 E_BUSY”要能被
-  提前发现。落地：`sdbus_stats_t` 增 `pinned_gap = front_seq − min(被
+  ——读者持有的版本年龄可观测而非更复杂回收器。落地：
+  `sdbus_stats_t` 增 `pinned_gap = front_seq − min(被
   pin buffer 的 seq)`；被 pin buffer 的 seq 不可变（不选 back），扫描
   零风险零状态。PostgreSQL/InnoDB vacuum 停滞同病根，同解。
 - **Cyclone/Fast DDS**（HISTORY.KEEP_LAST depth N + TRANSIENT_LOCAL）：
   “总线+N 深历史”的工业同类；其迟到者 bootstrap 语义（新订阅者接入先
-  取全量快照）记入 RTDB 预研：接入 = snapshot_ref。
+  取全量快照）记入 RTDB 预研：接入可用多域批量读取。
 - **持久化数据结构**（Clojure persistent vector 一族）：结构共享每版本
   O(log n) 增量 —— 拒绝：稠密小结构 + MCU，指针追逐败给连续 memcpy；
   域粒度 lazy 拷贝已是正确的增量粒度。
@@ -370,10 +367,13 @@ typedef struct {
 } sdbus_read_meta_t;
 sdbus_status_t     sdbus_read(sdbus_t*, sdbus_domain_t,
                               sdbus_read_req_t*, sdbus_read_meta_t*);
-sdbus_snapshot_t*  sdbus_snapshot_ref(sdbus_t*);
-sdbus_status_t     sdbus_snapshot_read(const sdbus_snapshot_t*, sdbus_domain_t,
-                                       sdbus_read_req_t* req, sdbus_read_meta_t*);
-void               sdbus_snapshot_unref(sdbus_snapshot_t*);
+typedef struct {
+    sdbus_domain_t dom;
+    sdbus_read_req_t req;
+    sdbus_read_meta_t* meta; /* 可 NULL */
+} sdbus_snapshot_ent_t;
+sdbus_status_t     sdbus_snapshot_copy(sdbus_t*, sdbus_snapshot_ent_t*,
+                                       size_t n, sdbus_version_t* version);
 
 /* 观测（任意线程，只读） */
 typedef struct {
@@ -383,7 +383,7 @@ typedef struct {
     uint64_t commits;     /* 累计 commit 成功数（宿主私有） */
     uint32_t retries;     /* pin 双重校验不一致重试累计（原子） */
     uint32_t busy;        /* 池尽 E_BUSY 次数（宿主私有） */
-    uint64_t pinned_gap;  /* front_seq − 最老被 pin 序：单调增长 ⇒ 疑似忘 unref */
+    uint64_t pinned_gap;  /* front_seq − 最老被 pin 序；长期增长可提示读者停滞 */
 } sdbus_stats_t;
 void           sdbus_get_stats(sdbus_t*, sdbus_stats_t*);
 void           sdbus_dump(sdbus_t*, FILE*);    /* 人读观测：状态/stats/池/域 */
@@ -394,7 +394,7 @@ sdbus_status_t sdbus_validate(sdbus_t*);   /* 分层自校验：bus→域→布�
 
 - 返回 `sdbus_status_t`：`SDBUS_OK / EINVAL(参数/契约) / EBUSY(池尽) /
   ENOTRUN|ENOTBUILD(状态机错位) / ENAMETOOLONG / ENOENT(lookup未命中)`。
-- 契约违反（同域并发写、持 snapshot 时 destroy）在 debug 构建用
+- 契约违反（同域并发写、在飞读取时 destroy）在 debug 构建用
   assert 拦截，release 构建尽力返回错误。
 - 不设 errno、不分配于读路径。
 
@@ -402,13 +402,12 @@ sdbus_status_t sdbus_validate(sdbus_t*);   /* 分层自校验：bus→域→布�
 
 - **实例只冻结一次**：`BUILD → RUN → DEAD`。`deactivate` 原子关闭 RUN
   并进入 DEAD；之后注册与 freeze 都拒绝。布局变化由上层创建新实例处理。
-- **deactivate 不释放资源**：在飞读操作可完成；已 pin 的 snapshot 在
-  `unref` 前可继续读取，因为布局和池都保持不变。
-- **destroy 才释放池与实例**：调用方必须先停止所有 API 调用并 unref
-  全部 snapshot；debug 构建断言 buffer pins 为零。销毁不与读者并发。
+- **deactivate 不释放资源**：已在飞的读操作可完成，布局和池保持不变。
+- **destroy 才释放池与实例**：调用方必须先停止所有 API 调用；
+  debug 构建断言 buffer pins 为零。销毁不与读者并发。
 - 单向状态移除 re-freeze 专用的 `q_refs`、`pub_gen`、控制面 drain、
   pool drain/reset 及其重建期间的快照布局保护。数据面 pin/refcnt 仍负责
-  运行期 buffer 回收与 snapshot 长持有。
+  运行期 buffer 回收与读取期间的短暂持有。
 - **状态可见性**：freeze 末尾 release 发布 RUN；运行 API acquire 检查状态。
   DEAD 之后实例内存仍由所有者持有，直到 destroy。
 
@@ -432,18 +431,18 @@ freeze 时 key 全集已知 → 构建定长开地址表（构建期保证零冲
 |---|---|---|
 | T1 | 4读者+1提交者，写入携带帧序的金丝雀，读者校验全域一致 | 无撕裂（核心不变量） |
 | T2 | T1 的 TSan/ASan/UBSan 全绿 | 协议内存序正确 |
-| T3 | 池=4，旧 front 被 pin → commit 连续轮转均跳过该块；unref 后恢复 | §5.3 回收 |
+| T3 | 池=4，旧 front 被 pin → commit 连续轮转均跳过该块；unpin 后恢复 | §5.3 回收 |
 | T4 | 池=3 无 pin 连续轮转 50 拍无 EBUSY；双 commit b→c→b，慢读者不误读 | epoch 杀 ABA |
-| T5 | snapshot 持有跨 N 次 commit，仍读旧版本且一致 | 借用语义 |
-| T6 | 池=3 + 持有 snapshot 直到它成唯一空槽 → commit EBUSY（零副作用）后恢复 | 满策略 |
+| T5 | 多域批量读与并发 commit，读出域均来自同一版本 | 跨域一致性 |
+| T6 | 池=3 + 在飞读者占用候选槽 → commit EBUSY（零副作用）后恢复 | 满策略 |
 | T7 | freeze 后注册 / RUN 前 commit → 状态机错误码 | 状态机 |
 | T8 | 伪 handle（含错位 magic）→ EINVAL，不崩溃 | opaque 校验 |
 | T9 | 名字表：命中/未命中/超长名 assert | 寻址 |
 | T10 | 多线程 write_frame 不相交域 + 串行 commit | 线程契约 |
-| T11 | 泄漏干净：ASan 测试目标默认随 LeakSanitizer；忘 unref 场景由 LSan + `pinned_gap` 单调增长双保险（§5.6 RocksDB 吸收） | 内存 |
+| T11 | 泄漏干净：ASan 测试目标默认随 LeakSanitizer；读路径不分配 | 内存 |
 | T12 | 隔拍更新：域在拍 N 更新、拍 N+1/N+2 跳过，发布值不回退 | lazy 补拷正确性 |
 | T13 | 稀疏更新压测：仅 10% 域更新，其余域跨多拍值稳定 | lazy + last_dirty |
-| T14 | 新鲜度：meta.last_dirty 与写入历史一致，旧快照可识别旧域 | 新鲜度硬需求 |
+| T14 | 新鲜度：meta.last_dirty 与读取版本的写入历史一致 | 新鲜度硬需求 |
 | T15 | 类型校验：错型写入返回 EINVAL，不越界 | 类型化域安全 |
 | T16 | 活动读者与单向 deactivate 并发安全；实例不能重新 freeze | lifecycle test |
 | T17 | 4 线程 write_frame 不同域（一域一线程）+ 串行 commit，TSan 干净 | dirty 一域一字节无竞争 |
@@ -465,7 +464,7 @@ freeze 时 key 全集已知 → 构建定长开地址表（构建期保证零冲
 2. 实现 = **C 实现 + C ABI**，C++ 模板层为可选封装（非 Core 依赖）。
 3. 拷贝 = **lazy 域级拷贝 + commit 补拷缺口域**（拒绝 v0 全量拷贝），
    `last_dirty` 同时作为按域新鲜度元数据随 meta 暴露（储能硬需求）。
-4. 池 = **pool_n = 3 + H 可配置**（H=并发长持有数），默认 4；
+4. 池 = **pool_n = 3 + H 可配置**（H=并发持有旧版本的读者数），默认 4；
    耗尽 fail-fast 返回 E_BUSY。
 - 并发正确性 = pin 双重校验（front + epoch），见 §5.4；
   多版本机制业界对照见 §5.6。

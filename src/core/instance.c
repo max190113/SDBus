@@ -43,7 +43,7 @@ sdbus_t* sdbus_create(const sdbus_config_t* cfg)
 
 void sdbus_destroy(sdbus_t* bus)
 {
-    /* destroy 前调用方必须停止所有 API 调用并 unref 全部 snapshot。 */
+    /* destroy 前调用方必须停止所有 API 调用。 */
     if (!bus || bus->magic != SDBUS_BUS_MAGIC) return;
     sdbus_a_store_rel32(&bus->state, SDBUS_S_DEAD);
 #ifndef NDEBUG

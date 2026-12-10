@@ -76,7 +76,7 @@ static int writer_loop(sdbus_t* bus)
         if (sdbus_write_frame(bus, d_cell, cell, 2)) return __LINE__;
         if (sdbus_write_frame(bus, d_pwr,  pwr,  2)) return __LINE__;
         if (sdbus_commit(bus))                        return __LINE__;
-        if ((k & 7) == 0) usleep(200);   /* 偶尔让读者多读旧版（借用语义） */
+        if ((k & 7) == 0) usleep(200);   /* 偶尔让读者多读版本 */
     }
     return 0;
 }
@@ -85,52 +85,28 @@ static int reader_check(sdbus_t* bus, uint32_t* last_k)
 {
     /* cellpack：两 U16 必须同为拍标签 k；power：两 F32 必须半价关系
      * —— 撕裂版本会把不同拍的数据混进同一份快照，当场失配 */
-    uint8_t vb[16]; uint32_t ts[2]; uint8_t q[2];
-    sdbus_read_req_t rq = { .value_buf = vb, .value_cap = sizeof vb,
-                            .ts_buf = ts, .quality_buf = q };
-    sdbus_read_meta_t m;
-
-    sdbus_snapshot_t* snap = sdbus_snapshot_ref(bus);
-    if (!snap) return __LINE__;
-
-    if (sdbus_snapshot_read(snap, d_cell, &rq, &m)) { sdbus_snapshot_unref(snap); return __LINE__; }
-    uint16_t va, vb2;
-    memcpy(&va, vb + 0, sizeof va);
-    memcpy(&vb2, vb + 2, sizeof vb2);
-    if (va != vb2) { sdbus_snapshot_unref(snap); return __LINE__; }
-    if (va == 0) {   /* 首拍未发布：订阅者起始态，合法，本轮重试 */
-        if (*last_k != 0) { sdbus_snapshot_unref(snap); return __LINE__; }
-        sdbus_snapshot_unref(snap); return 0;
-    }
-    if (va < *last_k) { sdbus_snapshot_unref(snap); return __LINE__; } /* 单调 */
-    *last_k = va;
-
-    if (sdbus_snapshot_read(snap, d_pwr, &rq, &m)) { sdbus_snapshot_unref(snap); return __LINE__; }
-    float p, i2;
-    memcpy(&p, vb + 0, sizeof p);
-    memcpy(&i2, vb + 4, sizeof i2);
-    if (!(p > 0.0f) || p != i2 * 2.0f) { sdbus_snapshot_unref(snap); return __LINE__; }
-
-    sdbus_snapshot_unref(snap);
+    uint16_t cell[2]; float pwr[2];
+    sdbus_snapshot_ent_t ents[] = {
+        { .dom = d_cell, .req = { .value_buf = cell, .value_cap = sizeof cell } },
+        { .dom = d_pwr, .req = { .value_buf = pwr, .value_cap = sizeof pwr } },
+    };
+    if (sdbus_snapshot_copy(bus, ents, 2, NULL)) return __LINE__;
+    if (cell[0] != cell[1] || pwr[0] != (float)cell[0] ||
+        pwr[1] * 2.0f != pwr[0]) return __LINE__;
+    if (cell[0] < *last_k) return __LINE__;
+    *last_k = cell[0];
     return 0;
 }
 
-/* ---- 对端崩溃场景（spec 02 §13-1 手术点 b 的行为边界实测） ----
- * 子进程抓一个快照（pin 住 buffer）后立刻 _exit —— 模拟读者暴死，
- * 其 refcnt 永不归零。验证：
- *   1. 父进程 commit 不受影响：pool_n=4 泄 1 剩 3，双缓冲轮转照活，
- *      不死锁不崩溃；
- *   2. stats.pinned 永久 >= 1（可观测的容量泄漏信号）；
- *   3. destroy 不可调用：debug 断言 pins==0 会触发 —— 调用方保证
- *      无人持有是 destroy 契约，跨进程形态下对端死亡检测/回收
- *      是 RTDB 服务层职责，不属 Core（结论随场景记录，不回避）。 */
+/* 完成复制后对端退出：调用返回时不留 pin。若进程在 API 内死亡，
+ * 跨进程 pin 回收仍需由部署层负责。 */
 static int crash_scenario(sdbus_t* bus)
 {
     pid_t pid = fork();
-    if (pid == 0) {                       /* 子：pin 一个快照后暴死 */
-        sdbus_snapshot_t* s = sdbus_snapshot_ref(bus);
-        (void)s;
-        _exit(1);                         /* 故意不 unref */
+    if (pid < 0) return __LINE__;
+    if (pid == 0) {
+        uint32_t last = 0;
+        _exit(reader_check(bus, &last) ? 2 : 1);
     }
     int st = 0;
     waitpid(pid, &st, 0);
@@ -152,12 +128,11 @@ static int crash_scenario(sdbus_t* bus)
     sdbus_get_stats(bus, &stt);
     if (stt.commits != 50) return __LINE__;
     if (stt.busy != 0)     return __LINE__;
-    if (stt.pinned < 1)    return __LINE__;   /* 泄漏可观测 */
+    if (stt.pinned != 0)   return __LINE__;
 
-    printf("rtdb_proto crash-scenario: peer died holding snapshot; "
-           "50 commits OK on shrunk pool, pinned=%u (leak visible)\n",
-           stt.pinned);
-    return 0;                             /* 不 destroy：见函数头注释 3 */
+    printf("rtdb_proto crash-scenario: peer exited after copy; "
+           "50 commits OK, pinned=%u\n", stt.pinned);
+    return 0;
 }
 
 int main(int argc, char** argv)
@@ -194,7 +169,8 @@ int main(int argc, char** argv)
         int cr = crash_scenario(bus);
         if (cr) { fprintf(stderr, "crash scenario FAIL at line %d\n", cr);
                   return 1; }
-        munmap(g_shm_base, g_shm_size);   /* 不 destroy，段整体回收 */
+        sdbus_destroy(bus);
+        munmap(g_shm_base, g_shm_size);
         return 0;
     }
 

@@ -1,5 +1,5 @@
 /* SDBus example — 单进程裸用（spec 02 §11 P3 交付）
- * 典型 BMS 采样回路：注册 → freeze → N 拍写+commit → 快照跨拍读 →
+ * 典型 BMS 采样回路：注册 → freeze → N 拍写+commit → 批量快照复制 →
  * stats/dump → destroy。另演示设定值下发与实测回灌。 */
 #include <sdbus/sdbus_ext.h>
 #include <stdio.h>
@@ -130,29 +130,25 @@ int main(void)
         if (sdbus_commit(bus) != SDBUS_OK) return 1;
     }
 
-    /* 3. 快照：跨拍持有，读到的永远是取快照那一刻的版本 */
-    sdbus_snapshot_t* snap = sdbus_snapshot_ref(bus);   /* pin seq=10 */
-    if (!snap) return 1;
-    for (uint16_t k = 11; k <= 20; k++) {               /* 继续推进 10 拍 */
+    /* 3. 批量快照：结果由调用方持有，不持有库内版本 */
+    uint16_t v[3]; uint32_t ts[3]; uint8_t q[3];
+    sdbus_read_req_t rq = { .value_buf = v, .value_cap = sizeof v,
+                            .ts_buf = ts, .quality_buf = q };
+    sdbus_read_meta_t m;
+    sdbus_snapshot_ent_t ent = { .dom = cell, .req = rq, .meta = &m };
+    sdbus_version_t version;
+    if (sdbus_snapshot_copy(bus, &ent, 1, &version) != SDBUS_OK) return 1;
+    printf("snapshot : seq=%llu volt=%u (copied at tick 10)\n",
+           (unsigned long long)version.seq, v[0]);
+    for (uint16_t k = 11; k <= 20; k++) {
         sdbus_wr_ent_t e = { .index = 0, .type = SDBUS_T_U16,
                              .val.u16 = 3200 + k, .ts = k, .quality = 3 };
         if (sdbus_write_frame(bus, cell, &e, 1) != SDBUS_OK) return 1;
         if (sdbus_commit(bus) != SDBUS_OK) return 1;
     }
-
-    uint16_t v[3]; uint32_t ts[3]; uint8_t q[3];
-    sdbus_read_req_t rq = { .value_buf = v, .value_cap = sizeof v,
-                            .ts_buf = ts, .quality_buf = q };
-    sdbus_read_meta_t m;
-
-    if (sdbus_snapshot_read(snap, cell, &rq, &m) != SDBUS_OK) return 1;
-    printf("snapshot : seq=%llu volt=%u (frozen at tick 10)\n",
-           (unsigned long long)m.version.seq, v[0]);
-
     if (sdbus_read(bus, cell, &rq, &m) != SDBUS_OK) return 1;
     printf("live read: seq=%llu volt=%u (tick 20)\n",
            (unsigned long long)m.version.seq, v[0]);
-    sdbus_snapshot_unref(snap);                    /* 快照归还，池恢复 */
 
     /* 4. 观测：stats 与 dump */
     sdbus_stats_t st;

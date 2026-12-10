@@ -1,4 +1,4 @@
-/* API 链接冒烟测试 — 全部 29 个公共入口"真实调用"覆盖
+/* API 链接冒烟测试 — 公共入口"真实调用"覆盖
  *
  * 背景（api-review P1-1）：sdbus_now 曾被误删函数体、只余头文件声明。
  * 静态库零引用不报错 + CI 全绿，消费者链接期才 undefined reference。
@@ -21,12 +21,14 @@
 } while (0)
 
 static int g_view_cb_calls;
+static int g_view_cb_bad;
 static void view_cb(const sdbus_view_t* vw, void* udata)
 {
     (void)udata;
     g_view_cb_calls++;
     if (vw->n_points != 2) {
         printf("FAIL: view n_points=%u\n", (unsigned)vw->n_points);
+        g_view_cb_bad = 1;
     }
 }
 
@@ -55,9 +57,7 @@ int main(void)
           == SDBUS_E_INVAL, "replace_packed(NULL)");
     CHECK(sdbus_commit(NULL) == SDBUS_E_INVAL, "commit(NULL)");
     CHECK(sdbus_read(NULL, NULL, NULL, NULL) == SDBUS_E_INVAL, "read(NULL)");
-    CHECK(sdbus_snapshot_ref(NULL) == NULL, "snapshot_ref(NULL)");
-    CHECK(sdbus_snapshot_read(NULL, NULL, NULL, NULL) == SDBUS_E_INVAL, "snapshot_read(NULL");
-    sdbus_snapshot_unref(NULL);                      /* no-op 契约 */
+    CHECK(sdbus_snapshot_copy(NULL, NULL, 0, NULL) == SDBUS_E_INVAL, "snapshot_copy(NULL)");
     CHECK(sdbus_sub_init(NULL, NULL, NULL, SDBUS_SUB_UPDATES, 0)
           == SDBUS_E_INVAL, "sub_init(NULL)");
     CHECK(sdbus_poll_copy(NULL, NULL, NULL, 0, NULL) == SDBUS_E_INVAL, "poll_copy(NULL)");
@@ -132,19 +132,19 @@ int main(void)
     CHECK(meta.updated_this_seq == 1 && meta.last_dirty == 2,
           "read freshness");
 
-    /* 快照读（版本冻结在 ref 时刻） */
-    sdbus_snapshot_t* snap = sdbus_snapshot_ref(b);
-    CHECK(snap != NULL, "snapshot_ref");
-    CHECK(sdbus_snapshot_read(snap, dom, &req, &meta) == SDBUS_OK
-          && v[0] == 100 && v[1] == 200 && meta.version.seq == 2,
-          "snapshot_read");
-    sdbus_snapshot_unref(snap);
+    /* 快照批量复制 */
+    sdbus_snapshot_ent_t se = { .dom = dom, .req = req, .meta = &meta };
+    sdbus_version_t version;
+    CHECK(sdbus_snapshot_copy(b, &se, 1, &version) == SDBUS_OK
+          && v[0] == 100 && v[1] == 200 && meta.version.seq == 2
+          && version.seq == 2, "snapshot_copy");
 
     /* 订阅：view 交付一次 → copy 追平（无新版不再交付） */
     g_view_cb_calls = 0;
     sdbus_poll_meta_t pm;
     CHECK(sdbus_poll_view(b, &sub, view_cb, NULL, &pm) == SDBUS_OK
-          && pm.delivered == 1 && g_view_cb_calls == 1, "poll_view");
+          && pm.delivered == 1 && g_view_cb_calls == 1 && !g_view_cb_bad,
+          "poll_view");
     sdbus_poll_ent_t ent = { .dom = dom,
                              .req = { .value_buf = v, .value_cap = sizeof v,
                                       .ts_buf = ts, .quality_buf = q } };

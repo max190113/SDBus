@@ -61,6 +61,10 @@ liburcu / ck_epoch / folly hazptr / percpu-refcount 逐个盘过：
 别名风险看优化器——两条独立轴线，别混为一谈**。
 
 ### T9. 控制面并发补课：lookup 配对 + 单向 SC 栅栏封 SB 窗口
+
+> 历史方案：后续改为单向生命周期，移除了 re-freeze、`q_refs`、
+> `pub_gen` 及此处的控制面 SC 栅栏；现行契约见 spec 02 §7a。
+
 追加审计发现两处"任意线程"契约漏洞：① `sdbus_lookup_domain`
 只挡 DEAD —— 读者在 RUN 合法调用期间，构建线程 deactivate→freeze
 的 `nametab_build` 会 free+realloc slots，在飞 probe = UAF；

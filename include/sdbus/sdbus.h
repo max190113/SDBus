@@ -9,8 +9,7 @@
  * @section sec_conc 并发契约（spec 02 §4）
  *  - create/register/freeze/deactivate/destroy : 生命周期线程（外部串行）
  *  - write_frame/write_packed/replace_packed/commit : 宿主线程（外部串行）
- *  - read/snapshot_ref/lookup                  : 任意线程（RUN 态）
- *  - snapshot_read/unref                       : 任意线程（snapshot 生命周期内）
+ *  - read/snapshot_copy/lookup                 : 任意线程（RUN 态）
  *
  * @section sec_err 错误模型（spec 02 §7）
  *  全部 API 返回 sdbus_status_t（构建函数以 NULL 表示失败）；校验类
@@ -68,8 +67,8 @@ typedef enum { SDBUS_TS_US = 0, SDBUS_TS_MS } sdbus_ts_unit_t;
 
 /** 构建配置：sdbus_create() 传入，freeze 后不可变。 */
 typedef struct {
-    uint32_t        pool_n;   /**< 快照池 buffer 数；建议 3+H（H=长持
-                                   快照数），0 → 编译期 SDBUS_POOL_N */
+    uint32_t        pool_n;   /**< 快照池 buffer 数；至少 3，按并发在飞读者数配置；
+                                   0 → 编译期 SDBUS_POOL_N */
     sdbus_ts_unit_t ts_unit;  /**< ts 旁挂粒度，默认 SDBUS_TS_US */
 } sdbus_config_t;
 
@@ -99,7 +98,7 @@ sdbus_t*       sdbus_create(const sdbus_config_t* cfg);
 /**
  * @brief  销毁总线实例并释放其全部资源。
  * @param  bus 总线句柄，NULL 为合法 no-op。
- * @note   销毁前必须停止所有 API 调用并释放全部 snapshot。可从任意状态
+ * @note   销毁前必须停止所有 API 调用。可从任意状态
  *         调用；RUN 态下也可先用 deactivate 停止 RUN-only 操作。
  */
 void           sdbus_destroy(sdbus_t* bus);
@@ -119,8 +118,8 @@ sdbus_status_t sdbus_freeze(sdbus_t* bus);
  * @param  bus 总线句柄。
  * @retval SDBUS_OK       进入 DEAD 态
  * @retval SDBUS_E_NOTRUN 当前不处于 RUN 态
- * @note   不释放内存；已 pin 的 snapshot 在 unref 前仍可读。此实例不能
- *         再 freeze 或注册；布局变化请创建新实例。
+ * @note   不释放内存；已在飞的读调用可完成。此实例不能再 freeze 或注册；
+ *         布局变化请创建新实例。
  */
 sdbus_status_t sdbus_deactivate(sdbus_t* bus);
 
@@ -328,7 +327,7 @@ sdbus_status_t sdbus_replace_packed(sdbus_t* bus, sdbus_domain_t dom,
 /**
  * @brief  提交：staging → 原子发布完整快照（seq 递增，读者可见边界）。
  * @retval SDBUS_OK       发布成功
- * @retval SDBUS_E_BUSY   池尽（读者长持挤兑；零副作用，自助重试）
+ * @retval SDBUS_E_BUSY   池尽（在飞读者挤兑；零副作用，自助重试）
  * @retval SDBUS_E_NOTRUN 构建态（未 freeze）
  * @note   仅宿主线程；E_BUSY 属正常流控，重试不丢数据。
  */
@@ -368,8 +367,12 @@ typedef struct {
                                  是否过期须结合 last_update_ts 与当前时间判断。 */
 } sdbus_read_meta_t;
 
-/** 快照句柄：不完全类型（opaque）；调用方持有至 snapshot_unref。 */
-typedef struct sdbus_snapshot_s sdbus_snapshot_t;
+/** 批量快照的一项；meta 可为 NULL。 */
+typedef struct {
+    sdbus_domain_t dom;
+    sdbus_read_req_t req;
+    sdbus_read_meta_t* meta;
+} sdbus_snapshot_ent_t;
 
 /**
  * @brief  活值读：pin 当前发布版本读出指定域（值/ts/quality）。
@@ -385,26 +388,18 @@ sdbus_status_t    sdbus_read(sdbus_t* bus, sdbus_domain_t dom,
                              sdbus_read_req_t* req, sdbus_read_meta_t* meta);
 
 /**
- * @brief  取可跨拍持有的只读快照（pin 当前版本，直到 unref）。
- * @return 快照句柄；非 RUN 态或分配失败返回 NULL。ref 固定 pin
- *         当前 front，不占候选池——池尽只体现在写端 E_BUSY。
- * @warning 长持暴露会压缩候选池（commit 端 E_BUSY 提前），用完即还。
+ * @brief  无分配批量复制多个域的同一发布版本。
+ * @param  ents 请求数组；n=0 时可为 NULL，仅返回版本。
+ * @param  version 可为 NULL；非 NULL 时返回共同版本身份。
+ * @retval SDBUS_E_INVAL 参数非法或值缓冲不足，所有输出不变。
+ * @retval SDBUS_E_NOTRUN 实例非 RUN，所有输出不变。
+ * @note   每项 ts_buf/quality_buf 非 NULL 时须有域点数个元素；
+ *         输出缓冲、元数据、version 和请求数组不得相互重叠。
+ *         先校验全部请求，一次 pin/copy/unpin；返回后不持有历史版本。
+ *         任意线程调用，destroy 前必须停止所有 API 调用。
  */
-sdbus_snapshot_t* sdbus_snapshot_ref(sdbus_t* bus);
-
-/**
- * @brief  从快照读指定域（版本 = ref 时刻冻结的 seq）。
- * @return 语义同 sdbus_read()。快照自 ref 起内容冻结，unref 前
- *         始终可读（包括 deactivate 后）；destroy 前必须 unref。
- * @note   任意线程；同一快照可并发读（只读引用）。
- */
-sdbus_status_t    sdbus_snapshot_read(const sdbus_snapshot_t* snap,
-                                      sdbus_domain_t dom,
-                                      sdbus_read_req_t* req,
-                                      sdbus_read_meta_t* meta);
-
-/** @brief 归还快照（与 ref 配对）；NULL 合法 no-op。 */
-void              sdbus_snapshot_unref(sdbus_snapshot_t* snap);
+sdbus_status_t    sdbus_snapshot_copy(sdbus_t* bus, sdbus_snapshot_ent_t* ents,
+                                      size_t n, sdbus_version_t* version);
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -2,9 +2,7 @@
  *
  * 单核上真实存在的并发形态不是多线程，而是"线程态被 ISR 抢占"：
  *   - 主循环：写者（write_frame + commit）兼线程态读者（sdbus_read）；
- *   - SysTick ISR（1 kHz）：读者，每 tick 一次瞬态 read，并长持一个
- *     snapshot 跨 HOLD_TICKS 个 tick 再 unref（钉住旧版本，逼 commit
- *     的候选扫描绕开被 pin buffer）。
+ *   - SysTick ISR（1 kHz）：每 tick 批量复制两个域。
  * 验证单核原子形态（屏障 + PRIMASK 临界区 RMW）下协议成立：
  *   T1 金丝雀（同拍同标签，撕裂即失配）/ 版本单调 / 结束时
  *   stats.pinned==0（线程态与 ISR 的 refcnt 加减无丢失更新）。 */
@@ -15,25 +13,22 @@
 extern void (*volatile bsp_tick_hook)(void);
 
 #define ISR_TICKS  400   /* ISR 读者运行的 tick 数（qemu 虚拟时钟 ≈ ms） */
-#define HOLD_TICKS 7
 #define MIN_ISR_READS 50   /* 抢占必须真实发生过，否则用例无意义 */
 
 static sdbus_t*       g_bus;
 static sdbus_domain_t g_cell, g_pwr;
 
 static volatile uint32_t g_isr_reads, g_isr_fail_line, g_isr_last_k;
-static sdbus_snapshot_t* g_held;
-static uint32_t          g_held_age;
 
 /* 校验 cellpack 两点同标签 + power 与之同拍；返回失败行号或 0 */
-static uint32_t check_snapshot(const sdbus_snapshot_t* s, uint32_t* k_out)
+static uint32_t check_snapshot(uint32_t* k_out)
 {
     uint16_t c[2]; float p[2];
-    sdbus_read_req_t rc = { .value_buf = c, .value_cap = sizeof c };
-    sdbus_read_req_t rp = { .value_buf = p, .value_cap = sizeof p };
-    sdbus_read_meta_t m;
-    if (sdbus_snapshot_read(s, g_cell, &rc, &m)) return __LINE__;
-    if (sdbus_snapshot_read(s, g_pwr,  &rp, &m)) return __LINE__;
+    sdbus_snapshot_ent_t ents[] = {
+        { .dom = g_cell, .req = { .value_buf = c, .value_cap = sizeof c } },
+        { .dom = g_pwr, .req = { .value_buf = p, .value_cap = sizeof p } },
+    };
+    if (sdbus_snapshot_copy(g_bus, ents, 2, NULL)) return __LINE__;
     if (c[0] != c[1])               return __LINE__;
     if (p[0] != (float)c[0])        return __LINE__;
     if (p[1] != (float)c[0] / 2.0f) return __LINE__;
@@ -53,15 +48,9 @@ static void isr_reader(void)
     if (c[0] < g_isr_last_k)                { g_isr_fail_line = __LINE__; return; }
     g_isr_last_k = c[0];
 
-    if (!g_held) {
-        g_held = sdbus_snapshot_ref(g_bus);
-        if (!g_held) { g_isr_fail_line = __LINE__; return; }
-        g_held_age = 0;
-    }
     uint32_t k;
-    uint32_t bad = check_snapshot(g_held, &k);   /* 被钉版本跨 tick 不得被改写 */
+    uint32_t bad = check_snapshot(&k);
     if (bad) { g_isr_fail_line = bad; return; }
-    if (++g_held_age >= HOLD_TICKS) { sdbus_snapshot_unref(g_held); g_held = NULL; }
 
     g_isr_reads++;
 }
@@ -109,18 +98,14 @@ int main(void)
         if (bad) { printf("FAIL: writer line %d (k=%lu)\n", bad, (unsigned long)k); return 1; }
 
         /* 线程态读者：与 ISR 读者对同一 refcnt 做 RMW（PRIMASK 临界区覆盖） */
-        sdbus_snapshot_t* s = sdbus_snapshot_ref(g_bus);
-        if (!s) { printf("FAIL: thread snapshot_ref\n"); return 1; }
         uint32_t tk;
-        uint32_t tb = check_snapshot(s, &tk);
-        sdbus_snapshot_unref(s);
+        uint32_t tb = check_snapshot(&tk);
         if (tb)            { printf("FAIL: thread reader line %lu\n", (unsigned long)tb); return 1; }
         if (tk < thr_last) { printf("FAIL: thread reader not monotonic\n"); return 1; }
         thr_last = tk; thr_reads++;
     }
     bsp_tick_hook = NULL;
     if (g_isr_fail_line) { printf("FAIL: isr reader line %lu\n", (unsigned long)g_isr_fail_line); return 1; }
-    if (g_held) { sdbus_snapshot_unref(g_held); g_held = NULL; }
     if (g_isr_reads < MIN_ISR_READS) {
         printf("FAIL: only %lu ISR reads — SysTick not preempting writer?\n",
                (unsigned long)g_isr_reads);
@@ -129,7 +114,7 @@ int main(void)
 
     sdbus_stats_t st;
     sdbus_get_stats(g_bus, &st);
-    if (st.pinned != 0)        { printf("FAIL: pinned=%lu after all unref (lost RMW?)\n", (unsigned long)st.pinned); return 1; }
+    if (st.pinned != 0)        { printf("FAIL: pinned=%lu after all reads (lost RMW?)\n", (unsigned long)st.pinned); return 1; }
     if (st.commits == 0)       { printf("FAIL: no commits\n"); return 1; }
     if (sdbus_validate(g_bus)) { printf("FAIL: validate\n"); return 1; }
     sdbus_destroy(g_bus);

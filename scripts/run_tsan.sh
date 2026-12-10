@@ -23,7 +23,7 @@ CC_BIN=${CC_TSAN:-clang}
 
 if ! command -v "$CC_BIN" >/dev/null 2>&1; then
     echo "SKIP: 未找到 TSan 可用编译器 (CC_TSAN=$CC_BIN)"
-    exit 0
+    exit 77
 fi
 
 OUT=$BIN_DIR/tsan

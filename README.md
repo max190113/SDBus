@@ -5,7 +5,7 @@
 [中文说明 (Chinese)](README.zh-CN.md)
 
 A lightweight **snapshot-domain data bus** for BMS / energy-storage systems:
-single-writer / multi-reader, lock-free, zero-copy reads. C11 with a plain
+single-writer / multi-reader, lock-free, consistent batch reads. C11 with a plain
 C ABI — the same core runs in-process, on MCUs (static flash-resident
 schema), and over shared memory.
 
@@ -15,7 +15,7 @@ schema), and over shared memory.
   has a dense value area with per-point `ts`/`quality` sidecar metadata.
 - The writer publishes whole frames via `write_frame` + `commit`; readers
   get a consistent, tear-free snapshot through a pin/epoch protocol —
-  no locks, no copies.
+  no locks; batch snapshots copy multiple domains from one version without allocation.
 - Define your points, then `freeze` to fix the layout; or precompute the
   layout into `const` tables with the generator and `freeze_static` at
   boot (MCU flavor: tables in flash, zero malloc, O(1) freeze).

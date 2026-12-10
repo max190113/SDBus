@@ -2,7 +2,7 @@
  * 覆盖：更新/周期两种模式的到期判定、复制/借用两种交付、同值写入
  * 仍算更新、跳拍合并（不补发中间版本）、非关注域不触发、空 commit
  * 不触发更新订阅、校验零副作用（游标不动）、deactivate 后停止 poll、
- * 借用占住候选池时写者 E_BUSY（慢适配器纪律）。 */
+ * 作用域借用返回后不持有池版本。 */
 #include <sdbus/sdbus_ext.h>
 #include <stdio.h>
 #include <string.h>
@@ -288,7 +288,7 @@ static void t_view(sdbus_t* b, sdbus_domain_t A, sdbus_sub_t* old_sub)
           "last callback is highest domain id in iter order");
 
     /* 回调内按布局直读片段：借 A 域的 value 区第一个 u32 == 66
-     * （用 snapshot_ref 之外的直接指针验证——回调传的就是版本 buffer
+     * （用直接指针验证——回调传的就是版本 buffer
      * 内本域切片；此处由 cb 捕获 A 的值） */
     CHECK(vc.vals[0] == 66 && mt.version.seq != 0,
           "A slice content read in-cb");
@@ -412,9 +412,7 @@ static void t_high_domain_id(void)
 #endif
 }
 
-/* 慢持有纪律：长持有（现在仅 ref 通道可达）占住候选池（pool=3 下界），
- * 写者 fail-fast E_BUSY，释放后可提交；view 作用域回调不可长持，
- * 池压只能来自 snapshot_ref */
+/* 作用域 view 返回后不持有池版本，可继续提交。 */
 static void t_slow_borrow(void)
 {
     sdbus_t* b3 = sdbus_create(&(sdbus_config_t){ .pool_n = 3 });
@@ -424,33 +422,16 @@ static void t_slow_borrow(void)
         &(sdbus_domain_desc_t){ .name = "D" });
     CHECK(D && sdbus_register_points(b3, D, k_d, 1) == SDBUS_OK &&
           sdbus_freeze(b3) == SDBUS_OK, "freeze pool3");
-
     sdbus_sub_t s3;
     CHECK(sub_all(b3, &s3, SDBUS_SUB_UPDATES, 0) != NULL, "sub pool3");
-
-    /* 持 1：初始版本（seq0）长持（snapshot_ref 通道） */
-    sdbus_snapshot_t* snap = sdbus_snapshot_ref(b3);
-    CHECK(snap != NULL, "pin seq0 snapshot");
-    /* 推进一版：scoped view 在调用内交付后即解 pin，不占池 */
-    CHECK(wr_u16(b3, D, 2) == SDBUS_OK && sdbus_commit(b3) == SDBUS_OK,
-          "commit seq1");
-    sdbus_poll_meta_t mt;
-    view_ctx_t vc = { .vals = { 0 } };
-    CHECK(sdbus_poll_view(b3, &s3, view_cb, &vc, &mt) == SDBUS_OK &&
-          mt.delivered == 1 && mt.version.seq == 1,
-          "scoped view seq1 (no lasting hold)");
-
-    /* front(seq1) 再持 + 旧版(seq0)持 + back 占用 → 候选扫不出 → E_BUSY */
-    sdbus_snapshot_t* snap1 = sdbus_snapshot_ref(b3);
-    CHECK(snap1 != NULL, "pin seq1 snapshot");
-    CHECK(wr_u16(b3, D, 3) == SDBUS_OK, "stage write");
-    CHECK(sdbus_commit(b3) == SDBUS_E_BUSY, "slow pinners → E_BUSY");
-    sdbus_snapshot_unref(snap1);
-    sdbus_snapshot_unref(snap);
-    CHECK(sdbus_commit(b3) == SDBUS_OK, "release → commit");
-    vc = (view_ctx_t){ .vals = { 0 } };
-    CHECK(sdbus_poll_view(b3, &s3, view_cb, &vc, &mt) == SDBUS_OK &&
-          mt.delivered == 1 && mt.version.seq == 2, "cursor advances");
+    for (int i = 1; i <= 20; i++) {
+        CHECK(wr_u16(b3, D, (uint16_t)i) == SDBUS_OK &&
+              sdbus_commit(b3) == SDBUS_OK, "commit after scoped view");
+        sdbus_poll_meta_t mt;
+        view_ctx_t vc = { .vals = { 0 } };
+        CHECK(sdbus_poll_view(b3, &s3, view_cb, &vc, &mt) == SDBUS_OK &&
+              mt.delivered == 1 && mt.version.seq == (uint64_t)i, "view delivery");
+    }
     bus_ref = NULL;
     sdbus_destroy(b3);
 }

@@ -97,9 +97,10 @@ static void t_stats(void)
     sdbus_get_stats(b, &st);
     CHECK(st.commits == 3 && st.front_seq == 3, "stats counts commits/seq");
 
-    /* 快照 pin → gap 随后续 commit 增长；unref → 归零 */
-    sdbus_snapshot_t* s = sdbus_snapshot_ref(b);   /* pin seq=3 版本 */
-    CHECK(s != NULL, "st snapshot ref");
+    /* 白盒 pin → gap 随后续 commit 增长；unref → 归零 */
+    uint32_t retries = 0;
+    sdbuf_t* s = sdbus_core_pin(b, &retries);   /* pin seq=3 版本 */
+    CHECK(s != NULL, "st internal pin");
     sdbus_get_stats(b, &st);
     CHECK(st.pinned == 1 && st.pinned_gap == 0, "stats pin visible, gap 0");
 
@@ -110,7 +111,7 @@ static void t_stats(void)
     CHECK(st.pinned == 1 && st.pinned_gap == 1,
           "stats gap detects pinned old version");
 
-    sdbus_snapshot_unref(s);
+    sdbus_core_unpin(s);
     sdbus_get_stats(b, &st);
     CHECK(st.pinned == 0 && st.pinned_gap == 0, "stats gap cleared after unref");
 
@@ -120,8 +121,8 @@ static void t_stats(void)
     sdbus_wr_ent_t e3 = ent_u16(0, 5);
     CHECK(sdbus_write_frame(b3, c3, &e3, 1) == SDBUS_OK, "busy w1");
     CHECK(sdbus_commit(b3) == SDBUS_OK, "busy c1");
-    sdbus_snapshot_t* s3 = sdbus_snapshot_ref(b3);
-    CHECK(s3 != NULL, "busy snapshot");
+    sdbuf_t* s3 = sdbus_core_pin(b3, &retries);
+    CHECK(s3 != NULL, "busy pin");
     CHECK(sdbus_write_frame(b3, c3, &e3, 1) == SDBUS_OK, "busy w2");
     CHECK(sdbus_commit(b3) == SDBUS_OK, "busy c2 spare");
     CHECK(sdbus_write_frame(b3, c3, &e3, 1) == SDBUS_OK, "busy w3");
@@ -130,7 +131,7 @@ static void t_stats(void)
     CHECK(sdbus_commit(b3) == SDBUS_E_BUSY, "busy still exhausted");
     sdbus_get_stats(b3, &st);
     CHECK(st.busy >= 2, "stats busy count");
-    sdbus_snapshot_unref(s3);
+    sdbus_core_unpin(s3);
     CHECK(sdbus_commit(b3) == SDBUS_OK, "busy resume");
     sdbus_destroy(b3);
     sdbus_destroy(b);
@@ -192,11 +193,13 @@ static void t_dump(void)
     sdbus_wr_ent_t e = ent_u16(0, 42);
     CHECK(sdbus_write_frame(b, cell, &e, 1) == SDBUS_OK, "dp write");
     CHECK(sdbus_commit(b) == SDBUS_OK, "dp commit");
-    sdbus_snapshot_t* s = sdbus_snapshot_ref(b);
-    CHECK(s != NULL, "dp snapshot");
+    uint32_t retries = 0;
+    sdbuf_t* s = sdbus_core_pin(b, &retries);
+    CHECK(s != NULL, "dp internal pin");
 
-    FILE* fp = tmpfile();
-    CHECK(fp != NULL, "dp tmpfile");
+    FILE* fp = fopen("sdbus-test-dump.out", "w+");
+    CHECK(fp != NULL, "dp output");
+    if (!fp) { sdbus_core_unpin(s); sdbus_destroy(b); return; }
     sdbus_dump(b, fp);                 /* 不崩即过半 */
     sdbus_dump(NULL, fp);              /* 坏 handle 路径 */
     sdbus_dump(b, NULL);               /* fp NULL 路径 */
@@ -212,7 +215,8 @@ static void t_dump(void)
     }
     CHECK(saw_front && saw_dom && saw_buf, "dump covers stats/pool/domains");
     fclose(fp);
-    sdbus_snapshot_unref(s);
+    remove("sdbus-test-dump.out");
+    sdbus_core_unpin(s);
     sdbus_destroy(b);
 }
 

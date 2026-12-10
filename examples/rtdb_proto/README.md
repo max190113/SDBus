@@ -13,7 +13,7 @@
 3. 父进程 `create/register/freeze` 完成后才 fork（布局初始化无竞争）；
 4. 父写子读 300 拍：每拍全域同标签金丝雀（`cellpack` 两 U16 同值、
    `power` 两 F32 呈 2 倍关系），撕裂版本当场失配；偶发 `usleep`
-   让读侧多读旧版，顺带压借用语义；
+   让读侧多读版本，验证批量复制一致性；
 5. 子进程校验单调 + 一致后 `_exit(0)`，父 `waitpid` 收尸。
 
 前提（spec 03 已证实）：原子面仅 `_Atomic` u32/void*，x86-64/ARM64
@@ -22,14 +22,9 @@
 
 ## 崩溃对端场景（`./rtdb_proto crash`）
 
-子进程 pin 一个快照后不 unref 直接 `_exit`，模拟读者暴死。实测行为边界：
-
-1. 父进程 commit 不受影响：`pool_n=4` 泄 1 剩 3，双缓冲轮转照活，
-   不死锁不崩溃；
-2. `stats.pinned` 永久 ≥ 1 —— 泄漏是可观测的容量信号，不藏不发；
-3. `destroy` 不可调用（debug 断言 pins==0 会触发）："调用方保证无人
-   持有"是 destroy 契约；跨进程形态下对端死亡检测/回收是 RTDB
-   服务层职责，不属 Core（结论随场景记录，不回避）。
+子进程完成批量复制后退出；父进程继续提交并验证 `pinned == 0`。
+本例不模拟进程在 API 内死亡；若在 pin 期间死亡，跨进程的回收仍需由
+部署层处理。
 
 ## 构建与运行
 
@@ -49,6 +44,5 @@ ctest --test-dir /tmp/b-rtdb
 
 ```text
 rtdb_proto: 300 commits cross-process, no tear, monotonic OK
-rtdb_proto crash-scenario: peer died holding snapshot; 50 commits OK on
-shrunk pool, pinned=1 (leak visible)
+rtdb_proto crash-scenario: peer exited after copy; 50 commits OK, pinned=0
 ```

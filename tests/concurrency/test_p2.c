@@ -6,6 +6,7 @@
  *         T16 单向 deactivate 与活动读者并发
  * 同一份源码编成两个 target：TSan（并发序）与 ASan+UBSan（内存）。 */
 #include <sdbus/sdbus.h>
+#include "sdbus_internal.h"
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -107,7 +108,7 @@ static sdbus_domain_t dom_at(sdbus_t* b, const char* n)
 
 /* ================= 单线程 ================= */
 
-/* T3：snapshot 持有者 pin 住的 buffer 不被选作新 back（commit 绕过它） */
+/* T3：白盒读者 pin 住的 buffer 不被选作新 back（commit 绕过它） */
 static void t3_pin_skip(void)
 {
     sdbus_t* b = build_std(4);
@@ -119,7 +120,8 @@ static void t3_pin_skip(void)
     wr_u16(b, cell, 0, 11);
     CHECK(sdbus_commit(b) == SDBUS_OK, "T3 c1");        /* front=pool[1] */
 
-    sdbus_snapshot_t* s = sdbus_snapshot_ref(b);        /* pin pool[1] */
+    uint32_t retries = 0;
+    sdbuf_t* s = sdbus_core_pin(b, &retries);        /* pin pool[1] */
     CHECK(s != NULL, "T3 ref");
 
     /* pool=4：front/back 之外两块空闲，被 pin 的那块须被跳过；
@@ -127,9 +129,9 @@ static void t3_pin_skip(void)
     for (int i = 0; i < 40; i++)
         CHECK(sdbus_commit(b) == SDBUS_OK, "T3 rotate skips pinned");
 
-    CHECK(sdbus_snapshot_read(s, cell, &rq, &m) == SDBUS_OK, "T3 snap read");
+    CHECK(sdbus_core_copy_out(b, cell, s, &rq, &m) == SDBUS_OK, "T3 snap read");
     CHECK(v[0] == 11, "T3 snapshot sees its own version");
-    sdbus_snapshot_unref(s);
+    sdbus_core_unpin(s);
 
     CHECK(sdbus_commit(b) == SDBUS_OK, "T3 commit after unref");
     sdbus_destroy(b);
@@ -152,7 +154,7 @@ static void t4_rotation(void)
     sdbus_destroy(b);
 }
 
-/* T5：snapshot 跨多拍持有，读到的始终是取快照那一拍的版本 */
+/* T5：白盒 pin 跨多拍持有，读到的始终是取快照那一拍的版本 */
 static void t5_cross_frame(void)
 {
     sdbus_t* b = build_std(4);
@@ -163,7 +165,8 @@ static void t5_cross_frame(void)
 
     wr_u16(b, cell, 0, 100);
     CHECK(sdbus_commit(b) == SDBUS_OK, "T5 c1");
-    sdbus_snapshot_t* s = sdbus_snapshot_ref(b);
+    uint32_t retries = 0;
+    sdbuf_t* s = sdbus_core_pin(b, &retries);
     CHECK(s != NULL, "T5 ref");
 
     for (int i = 0; i < 10; i++) {
@@ -171,17 +174,17 @@ static void t5_cross_frame(void)
         CHECK(sdbus_commit(b) == SDBUS_OK, "T5 c");
     }
     for (int i = 0; i < 5; i++) {
-        CHECK(sdbus_snapshot_read(s, cell, &rq, &m) == SDBUS_OK, "T5 snap");
+        CHECK(sdbus_core_copy_out(b, cell, s, &rq, &m) == SDBUS_OK, "T5 snap");
         CHECK(v[0] == 100, "T5 snapshot value frozen");
         CHECK(m.version.seq == 1, "T5 snapshot seq frozen");
     }
     CHECK(sdbus_read(b, cell, &rq, &m) == SDBUS_OK, "T5 live read");
     CHECK(v[0] == 209 && m.version.seq == 11, "T5 live sees latest");
-    sdbus_snapshot_unref(s);
+    sdbus_core_unpin(s);
     sdbus_destroy(b);
 }
 
-/* T6：池下界 3 = front+back+回收槽；快照长期持有唯一回收槽 → 池尽 E_BUSY；
+/* T6：池下界 3 = front+back+回收槽；白盒 pin 长期持有唯一回收槽 → 池尽 E_BUSY；
  * unref 后恢复。注意：首次 commit 仍可前进（快照 pin 的是旧 front，回收槽
  * 另有一块），只有在旧 front 变成"唯一空隙"时才耗尽。 */
 static void t6_busy(void)
@@ -194,7 +197,8 @@ static void t6_busy(void)
 
     wr_u16(b, cell, 0, 7);
     CHECK(sdbus_commit(b) == SDBUS_OK, "T6 c1");
-    sdbus_snapshot_t* s = sdbus_snapshot_ref(b);        /* pin 当前 front */
+    uint32_t retries = 0;
+    sdbuf_t* s = sdbus_core_pin(b, &retries);        /* pin 当前 front */
     CHECK(s != NULL, "T6 ref");
 
     wr_u16(b, cell, 0, 8);
@@ -211,14 +215,14 @@ static void t6_busy(void)
     CHECK(m.version.seq == seq_before && v[0] == 8,
           "T6 EBUSY published nothing");
 
-    sdbus_snapshot_unref(s);
+    sdbus_core_unpin(s);
     CHECK(sdbus_commit(b) == SDBUS_OK, "T6 commit resumes after unref");
     CHECK(sdbus_read(b, cell, &rq, &m) == SDBUS_OK, "T6 final read");
     CHECK(v[0] == 9, "T6 pending data published");
     sdbus_destroy(b);
 }
 
-/* T14：版本化新鲜度 —— 旧快照报旧拍的 last_dirty，新版报最新 */
+/* T14：版本化新鲜度 —— 内部 pin 报旧拍的 last_dirty，新版报最新 */
 static void t14_dseq(void)
 {
     sdbus_t* b = build_std(4);
@@ -229,7 +233,8 @@ static void t14_dseq(void)
 
     wr_u16(b, cell, 0, 10);
     CHECK(sdbus_commit(b) == SDBUS_OK, "T14 c1");
-    sdbus_snapshot_t* s = sdbus_snapshot_ref(b);       /* seq=1, cell dirty@1 */
+    uint32_t retries = 0;
+    sdbuf_t* s = sdbus_core_pin(b, &retries);       /* seq=1, cell dirty@1 */
     CHECK(s != NULL, "T14 ref");
 
     for (int i = 0; i < 4; i++) {                       /* → seq=5 */
@@ -237,7 +242,7 @@ static void t14_dseq(void)
         CHECK(sdbus_commit(b) == SDBUS_OK, "T14 c");
     }
 
-    CHECK(sdbus_snapshot_read(s, cell, &rq, &sm) == SDBUS_OK, "T14 snap read");
+    CHECK(sdbus_core_copy_out(b, cell, s, &rq, &sm) == SDBUS_OK, "T14 snap read");
     CHECK(v[0] == 10, "T14 snapshot old value");
     CHECK(sm.version.seq == 1, "T14 snapshot old seq");
     CHECK(sm.last_dirty == 1, "T14 snapshot dseq==1 (old freshness)");
@@ -245,7 +250,71 @@ static void t14_dseq(void)
     CHECK(sdbus_read(b, cell, &rq, &m) == SDBUS_OK, "T14 live read");
     CHECK(v[0] == 50, "T14 live new value");
     CHECK(m.last_dirty == 5, "T14 live dseq==5");
-    sdbus_snapshot_unref(s);
+    sdbus_core_unpin(s);
+    sdbus_destroy(b);
+}
+
+static void t_snapshot_invalid(void)
+{
+    sdbus_t* b = build_std(3);
+    sdbus_t* other = build_std(3);
+    uint16_t cell[3] = { 11, 12, 13 };
+    float pwr[2] = { 14, 15 };
+    uint32_t ts[3] = { 16, 17, 18 };
+    uint8_t quality[3] = { 19, 20, 21 };
+    sdbus_read_meta_t meta[2], saved_meta[2];
+    sdbus_version_t version = { 22, 23 };
+    memset(meta, 0x5a, sizeof meta);
+    memcpy(saved_meta, meta, sizeof meta);
+    sdbus_snapshot_ent_t e[] = {
+        { .dom = dom_at(b, "cellpack"),
+          .req = { .value_buf = cell, .value_cap = sizeof cell,
+                   .ts_buf = ts, .quality_buf = quality }, .meta = &meta[0] },
+        { .dom = dom_at(b, "power"),
+          .req = { .value_buf = pwr, .value_cap = sizeof pwr }, .meta = &meta[1] },
+    };
+    e[1].req.value_cap = sizeof pwr - 1;
+    CHECK(sdbus_snapshot_copy(b, e, 2, &version) == SDBUS_E_INVAL,
+          "batch invalid second capacity");
+    CHECK(cell[0] == 11 && cell[1] == 12 && cell[2] == 13 &&
+          pwr[0] == 14 && pwr[1] == 15 && ts[0] == 16 &&
+          ts[1] == 17 && ts[2] == 18 && quality[0] == 19 &&
+          quality[1] == 20 && quality[2] == 21 &&
+          memcmp(meta, saved_meta, sizeof meta) == 0 &&
+          version.seq == 22 && version.commit_ts == 23,
+          "invalid batch leaves all outputs unchanged");
+    e[1].req.value_cap = sizeof pwr;
+    e[1].dom = dom_at(other, "power");
+    CHECK(sdbus_snapshot_copy(b, e, 2, &version) == SDBUS_E_INVAL,
+          "batch rejects foreign domain");
+    CHECK(cell[0] == 11 && memcmp(meta, saved_meta, sizeof meta) == 0 &&
+          version.seq == 22, "foreign domain leaves output unchanged");
+    CHECK(sdbus_snapshot_copy(b, NULL, 1, &version) == SDBUS_E_INVAL,
+          "batch null array");
+    CHECK(sdbus_snapshot_copy(b, NULL, 0, &version) == SDBUS_OK &&
+          version.seq == 0, "empty batch returns version");
+    e[1].dom = dom_at(b, "power");
+    e[1].req.value_buf = NULL;
+    version.seq = 22;
+    CHECK(sdbus_snapshot_copy(b, e, 2, &version) == SDBUS_E_INVAL &&
+          cell[0] == 11 && version.seq == 22, "null buffer leaves output intact");
+    e[1].req.value_buf = pwr;
+    CHECK(wr_u16(b, e[0].dom, 0, 42) == SDBUS_OK &&
+          sdbus_commit(b) == SDBUS_OK, "batch metadata commit");
+    CHECK(sdbus_snapshot_copy(b, e, 2, &version) == SDBUS_OK &&
+          cell[0] == 42 && ts[0] == 1 && quality[0] == 3 &&
+          meta[0].last_dirty == 1 && meta[0].updated_this_seq == 1 &&
+          meta[1].last_dirty == 0 && meta[1].updated_this_seq == 0 &&
+          meta[0].version.seq == version.seq && meta[1].version.seq == version.seq &&
+          meta[0].version.commit_ts == version.commit_ts &&
+          meta[1].version.commit_ts == version.commit_ts,
+          "batch values sidecars and per-domain freshness");
+    CHECK(sdbus_deactivate(b) == SDBUS_OK, "batch deactivate");
+    version.seq = 22;
+    cell[0] = 11;
+    CHECK(sdbus_snapshot_copy(b, e, 2, &version) == SDBUS_E_NOTRUN &&
+          cell[0] == 11 && version.seq == 22, "dead batch leaves outputs intact");
+    sdbus_destroy(other);
     sdbus_destroy(b);
 }
 
@@ -254,6 +323,69 @@ static void t14_dseq(void)
 #define NFRAMES 2000
 typedef struct { sdbus_t* b; sdbus_domain_t dom; _Atomic int* stop; } rctx_t;
 typedef struct { sdbus_t* b; sdbus_domain_t dom; _Atomic int* stop; } wctx_t;
+
+typedef struct {
+    sdbus_t* b;
+    sdbus_domain_t a, bdom;
+    _Atomic int stop;
+    _Atomic unsigned reads, errors;
+} batch_ctx_t;
+
+static void* batch_reader(void* p)
+{
+    batch_ctx_t* c = p;
+    uint16_t a[NCANARY], b[NCANARY];
+    sdbus_read_meta_t ma, mb;
+    sdbus_version_t version;
+    sdbus_snapshot_ent_t e[] = {
+        { .dom = c->a, .req = { .value_buf = a, .value_cap = sizeof a }, .meta = &ma },
+        { .dom = c->bdom, .req = { .value_buf = b, .value_cap = sizeof b }, .meta = &mb },
+    };
+    while (!atomic_load(&c->stop)) {
+        if (sdbus_snapshot_copy(c->b, e, 2, &version) != SDBUS_OK) {
+            atomic_fetch_add(&c->errors, 1);
+            continue;
+        }
+        for (int i = 0; i < NCANARY; i++)
+            if (a[i] != b[i] || a[i] != a[0])
+                atomic_fetch_add(&c->errors, 1);
+        if (ma.version.seq != version.seq || mb.version.seq != version.seq ||
+            ma.version.commit_ts != version.commit_ts ||
+            mb.version.commit_ts != version.commit_ts || a[0] != version.seq)
+            atomic_fetch_add(&c->errors, 1);
+        atomic_fetch_add(&c->reads, 1);
+    }
+    return NULL;
+}
+
+static void t_batch_concurrent(void)
+{
+    sdbus_t* b = build_multi(6, 2);
+    batch_ctx_t c = { .b = b, .a = dom_at(b, "d0"), .bdom = dom_at(b, "d1") };
+    pthread_t readers[3];
+    int n = 0;
+    for (; n < 3; n++) {
+        if (pthread_create(&readers[n], NULL, batch_reader, &c) != 0) {
+            CHECK(0, "batch reader create");
+            break;
+        }
+    }
+    if (!n) { sdbus_destroy(b); return; }
+    while (atomic_load(&c.reads) == 0) sched_yield();
+    for (uint16_t i = 1; i <= NFRAMES; i++) {
+        CHECK(wr_all4(b, c.a, i) == SDBUS_OK && wr_all4(b, c.bdom, i) == SDBUS_OK,
+              "batch writes");
+        sdbus_status_t rc;
+        do { rc = sdbus_commit(b); if (rc == SDBUS_E_BUSY) sched_yield(); }
+        while (rc == SDBUS_E_BUSY);
+        CHECK(rc == SDBUS_OK, "batch commit");
+    }
+    atomic_store(&c.stop, 1);
+    for (int i = 0; i < n; i++) pthread_join(readers[i], NULL);
+    CHECK(atomic_load(&c.reads) > 0 && atomic_load(&c.errors) == 0,
+          "batch concurrent cross-domain consistency");
+    sdbus_destroy(b);
+}
 
 /* T1 写者：每拍把 4 点写成同值（帧内金丝雀），池尽则重试（零副作用） */
 static void* t1_writer(void* p)
@@ -445,8 +577,10 @@ int main(void)
     t5_cross_frame();
     t6_busy();
     t14_dseq();
+    t_snapshot_invalid();
 
     t1_no_tearing();
+    t_batch_concurrent();
     t10_disjoint();
     t16_deactivate_once();
     if (atomic_load(&g_fail)) {

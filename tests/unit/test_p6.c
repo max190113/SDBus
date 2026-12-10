@@ -328,20 +328,17 @@ int main(void)
     CHECK(sdbus_poll_copy(wb, &sub, &pe, 1, &pm) == SDBUS_OK, "F poll3");
     CHECK(pm.delivered == 1 && sv[0] == 1, "F poll due");  /* 到期交付 */
 
-    /* 快照守卫 + happy + 生命周期关闭后的 snapshot */
-    CHECK(!sdbus_snapshot_ref(NULL), "F snap ref null");
-    sdbus_snapshot_t* snap = sdbus_snapshot_ref(wb);
-    CHECK(snap, "F snap");
-    sdbus_read_req_t sr = { .value_buf = rv, .value_cap = sizeof rv,
-                            .ts_buf = rts, .quality_buf = rq };
-    CHECK(sdbus_snapshot_read(NULL, dmono, &sr, &rm) == SDBUS_E_INVAL, "F sr null");
-    CHECK(sdbus_snapshot_read(snap, dmono, &sr, &rm) == SDBUS_OK, "F sr ok");
-    CHECK(rm.version.seq >= 1 && rv[0] == 1, "F sr vals");
-    sr.value_buf = NULL;
-    CHECK(sdbus_snapshot_read(snap, dmono, &sr, &rm) == SDBUS_E_INVAL, "F sr buf");
-    sr.value_buf = rv; sr.value_cap = 4;
-    CHECK(sdbus_snapshot_read(snap, dmono, &sr, &rm) == SDBUS_E_INVAL, "F sr cap");
-    sdbus_snapshot_unref(NULL);                          /* NULL：合法 no-op */
+    /* 批量快照守卫与成功路径 */
+    sdbus_snapshot_ent_t se = { .dom = dmono,
+        .req = { .value_buf = rv, .value_cap = sizeof rv,
+                 .ts_buf = rts, .quality_buf = rq }, .meta = &rm };
+    CHECK(sdbus_snapshot_copy(NULL, &se, 1, NULL) == SDBUS_E_INVAL, "F snap null");
+    CHECK(sdbus_snapshot_copy(wb, &se, 1, NULL) == SDBUS_OK, "F snap ok");
+    CHECK(rm.version.seq >= 1 && rv[0] == 1, "F snap vals");
+    se.req.value_buf = NULL;
+    CHECK(sdbus_snapshot_copy(wb, &se, 1, NULL) == SDBUS_E_INVAL, "F snap buf");
+    se.req.value_buf = rv; se.req.value_cap = 4;
+    CHECK(sdbus_snapshot_copy(wb, &se, 1, NULL) == SDBUS_E_INVAL, "F snap cap");
 
     /* 关闭前的统计值可读。 */
     sdbus_get_stats(wb, NULL);
@@ -349,15 +346,14 @@ int main(void)
     CHECK(st.commits >= 3, "F stats commits");
     CHECK(st.busy == 0, "F stats busy");
 
-    /* deactivate 进入 DEAD，不释放仍被 pin 的 buffer；snapshot 仍可读。 */
+    /* deactivate 进入 DEAD，后续批量快照不可读。 */
     CHECK(sdbus_deactivate(wb) == SDBUS_OK, "F deact");
     CHECK(sdbus_poll_copy(wb, &sub, &pe, 1, &pm) == SDBUS_E_NOTRUN,
           "F poll dead");
-    sr.value_cap = sizeof rv;
-    CHECK(sdbus_snapshot_read(snap, dmono, &sr, &rm) == SDBUS_OK,
-          "F snapshot remains readable after deactivate");
+    se.req.value_cap = sizeof rv;
+    CHECK(sdbus_snapshot_copy(wb, &se, 1, NULL) == SDBUS_E_NOTRUN,
+          "F snapshot after deactivate");
     CHECK(sdbus_freeze(wb) == SDBUS_E_NOTBUILD, "F cannot refreeze");
-    sdbus_snapshot_unref(snap);
     CHECK(sdbus_validate(wb) == SDBUS_OK, "F validate dead");
 
     sdbus_dump(wb, stdout);
@@ -446,7 +442,7 @@ int main(void)
         sdbus_plat_free(q2);
     }
 
-    /* ================= J. 审计回归（溢出/重装/跨拍快照） ================= */
+    /* ================= J. 审计回归（溢出/重装/批量快照） ================= */
     {
         /* J1: freeze_static 偏移回绕拒绝 */
         static const sdbus_type_t jt[1] = { SDBUS_T_U32 };
@@ -499,7 +495,7 @@ int main(void)
                   == SDBUS_E_INVAL, "J4 mul overflow");
         sdbus_destroy(ob);
 
-        /* J5: snapshot 在 DEAD 生命周期内仍使用原布局；不能追加新域。 */
+        /* J5: DEAD 生命周期不能追加新域或读批量快照。 */
         sdbus_t* xb = mk_bus(3, SDBUS_TS_US);
         sdbus_point_desc_t xpt[1] = { { "x0", SDBUS_T_U32 } };
         sdbus_domain_t xd0 = reg_dom(xb, "x0", xpt, 1);
@@ -509,8 +505,6 @@ int main(void)
         sdbus_wr_ent_t xw = ent(0, SDBUS_T_U32, 0x1234);
         CHECK(sdbus_write_frame(xb, xd0, &xw, 1) == SDBUS_OK &&
               sdbus_commit(xb) == SDBUS_OK, "J5 commit");
-        sdbus_snapshot_t* snap = sdbus_snapshot_ref(xb);
-        CHECK(snap != NULL, "J5 snap");
         CHECK(sdbus_deactivate(xb) == SDBUS_OK, "J5 deactivate");
         CHECK(sdbus_register_points(xb, xd0, xpt, 1) == SDBUS_E_NOTBUILD,
               "J5 cannot register points in DEAD");
@@ -521,9 +515,9 @@ int main(void)
         uint32_t xv = 0;
         sdbus_read_req_t xr = { .value_buf = &xv, .value_cap = sizeof xv };
         sdbus_read_meta_t xm;
-        CHECK(sdbus_snapshot_read(snap, xd0, &xr, &xm) == SDBUS_OK &&
-              xv == 0x1234 && xm.last_dirty == 1, "J5 old dom meta ok");
-        sdbus_snapshot_unref(snap);
+        sdbus_snapshot_ent_t xe = { .dom = xd0, .req = xr, .meta = &xm };
+        CHECK(sdbus_snapshot_copy(xb, &xe, 1, NULL) == SDBUS_E_NOTRUN,
+              "J5 dead snapshot rejected");
         sdbus_destroy(xb);
     }
 

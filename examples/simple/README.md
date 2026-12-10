@@ -12,10 +12,9 @@
      `sdbus_freeze`（布局定版，`seq=0` 全零版本发布）。
 2. **数据面：10 拍采样**
    - 每拍 `sdbus_write_frame` + `sdbus_commit`，单写者整帧发布。
-3. **快照（借用语义）**
-   - `sdbus_snapshot_ref` pin 住 tick 10 的版本，继续推进 10 拍后
-     `sdbus_snapshot_read` —— 读到的永远是取快照那一刻的数据，跨拍不撕裂；
-     `sdbus_read` 则读实时最新版（tick 20）做对照。
+3. **快照（批量复制）**
+   - `sdbus_snapshot_copy` 将 tick 10 的版本复制到调用方缓冲；
+     继续提交后 `sdbus_read` 读取最新版（tick 20），无跨调用 pin。
 4. **观测接口**
    - `sdbus_get_stats`（commits / front_seq / free / pinned_gap）、
      `sdbus_dump`（布局与池状态全景）、`sdbus_validate`（一致性校验）。
@@ -50,5 +49,5 @@ example: OK
 
 包含 `<sdbus/sdbus_ext.h>`（核心 API + 订阅/观测扩展）：`create /
 register_domain / register_points / freeze / write_frame / commit /
-snapshot_ref / snapshot_read / snapshot_unref / read / sub_init /
+snapshot_copy / read / sub_init /
 poll_view / poll_copy / get_stats / dump / validate / destroy`。

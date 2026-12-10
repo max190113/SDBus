@@ -56,9 +56,8 @@ typedef struct {
  * @retval SDBUS_OK       建立成功，base/last_seq = 当前发布版本
  * @retval SDBUS_E_INVAL  参数非法
  * @retval SDBUS_E_NOTRUN 构建态
- * @note   **不隐式交付当前版本** —— 需要初始全量的调用方在建游标时
- *         用 sdbus_read/snapshot 读取同一基准，避免"先读后另取基准"
- *         留出空档（spec 05 §3）。
+ * @note   **不隐式交付当前版本** —— 需要初始全量时可先建订阅再复制当前版本；
+ *         复制和建订阅不是原子操作，调用方需按版本去重或协调写者。
  */
 sdbus_status_t sdbus_sub_init(sdbus_t* bus, sdbus_sub_t* sub,
                               const uint8_t* interest,
@@ -158,8 +157,7 @@ typedef struct {
     uint32_t busy;        /**< commit E_BUSY 累计 */
     uint32_t retries;     /**< pin 双校验重试累计 */
     uint64_t pinned_gap;  /**< front_seq − 最老被 pin 版本 seq；单调
-                              增长 ⇒ 疑似忘 unref（RocksDB 快照年龄
-                              监控同构） */
+                              增长 ⇒ 可能存在慢的在飞读取或回调 */
 } sdbus_stats_t;
 
 /** @brief 取运行统计快照（任意线程）。 */

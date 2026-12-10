@@ -4,14 +4,14 @@
 
 [English](README.md)
 
-面向 BMS/储能的**轻量快照域数据总线**：单写多读、无锁、零拷贝读。
+面向 BMS/储能的**轻量快照域数据总线**：单写多读、无锁、批量一致读。
 C11 + C ABI，单进程裸用 / MCU 静态段 / 共享内存形态共用同一 Core。
 
 ## 一分钟理解
 
 - 数据按**类型化域**组织（cellpack、power……），每域值区稠密、
   ts/quality 旁挂；
-- 写方 `write_frame` + `commit` 发布整拍，读者 `read`/`snapshot_read`
+- 写方 `write_frame` + `commit` 发布整拍，读者 `read`/`snapshot_copy`
   拿到无撕裂的整版本（pin/epoch 协议，无锁）；
 - 点表定义 → 一次 `freeze` 定布局；或用生成器预计算成 `const` 表
   `freeze_static` 装入（MCU：表落 flash、构建期零 malloc）。
