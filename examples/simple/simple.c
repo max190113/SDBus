@@ -1,8 +1,35 @@
 /* SDBus example — 单进程裸用（spec 02 §11 P3 交付）
  * 典型 BMS 采样回路：注册 → freeze → N 拍写+commit → 批量快照复制 →
  * stats/dump → destroy。另演示设定值下发与实测回灌。 */
+#define _POSIX_C_SOURCE 200809L
 #include <sdbus/sdbus_ext.h>
 #include <stdio.h>
+#include <time.h>
+
+static sdbus_busy_action_t retry_busy(uint32_t attempt, void* udata)
+{
+    (void)udata;
+    if (attempt >= 3) return SDBUS_BUSY_STOP;
+
+    /* Let pinned readers release; RETRY rescans within the same commit. */
+    const struct timespec delay = { .tv_nsec = 1000000L };
+    if (nanosleep(&delay, NULL) != 0) {
+        perror("busy handler nanosleep");
+        return SDBUS_BUSY_STOP;
+    }
+    return SDBUS_BUSY_RETRY;
+}
+
+static int publish_sample(sdbus_t* bus)
+{
+    sdbus_status_t rc = sdbus_commit(bus);
+    if (rc == SDBUS_OK) return 0;
+    if (rc == SDBUS_E_BUSY)
+        fprintf(stderr, "sample not published: snapshot pool is still busy\n");
+    else
+        fprintf(stderr, "sample commit failed: %d\n", (int)rc);
+    return 1;
+}
 
 static int writeback_demo(void)
 {
@@ -112,6 +139,12 @@ int main(void)
         { "soc",       SDBUS_T_U16 },
     };
     if (sdbus_register_points(bus, cell, pts, 3) != SDBUS_OK) return 1;
+    /* Optional: register before freeze; otherwise a full pool returns E_BUSY. */
+    if (sdbus_set_busy_handler(bus, retry_busy, NULL) != SDBUS_OK) {
+        fprintf(stderr, "failed to register sample busy handler\n");
+        sdbus_destroy(bus);
+        return 1;
+    }
     if (sdbus_freeze(bus) != SDBUS_OK) return 1;   /* seq=0 全零版本已发布 */
 
     /* 2. 数据面：模拟 10 拍采样（写 + 提交） */
@@ -125,7 +158,10 @@ int main(void)
               .ts = tick, .quality = 3 },
         };
         if (sdbus_write_frame(bus, cell, e, 3) != SDBUS_OK) return 1;
-        if (sdbus_commit(bus) != SDBUS_OK) return 1;
+        if (publish_sample(bus) != 0) {
+            sdbus_destroy(bus);
+            return 1;
+        }
     }
 
     /* 3. 批量快照：结果由调用方持有，不持有库内版本 */
@@ -143,7 +179,10 @@ int main(void)
         sdbus_wr_ent_t e = { .index = 0, .type = SDBUS_T_U16,
                              .val.u16 = 3200 + k, .ts = k, .quality = 3 };
         if (sdbus_write_frame(bus, cell, &e, 1) != SDBUS_OK) return 1;
-        if (sdbus_commit(bus) != SDBUS_OK) return 1;
+        if (publish_sample(bus) != 0) {
+            sdbus_destroy(bus);
+            return 1;
+        }
     }
     if (sdbus_read(bus, cell, &rq, &m) != SDBUS_OK) return 1;
     printf("live read: seq=%llu volt=%u (tick 20)\n",

@@ -9,9 +9,14 @@
 1. **构建期（schema 声明）**
    - `sdbus_create`（`pool_n=4`）→ `sdbus_register_domain("cellpack")` →
      `sdbus_register_points`（`cell_volt` U16 / `cell_temp` I16 / `soc` U16）→
+     `sdbus_set_busy_handler`（可选）→
      `sdbus_freeze`（布局定版，`seq=0` 全零版本发布）。
 2. **数据面：10 拍采样**
    - 每拍 `sdbus_write_frame` + `sdbus_commit`，单写者整帧发布。
+   - 无可用槽时，`retry_busy` 等待 1 ms 后返回 `SDBUS_BUSY_RETRY`，让同一次
+     `commit` 重新扫描。达到重试上限后返回 `SDBUS_BUSY_STOP`，本次提交返回
+     `SDBUS_E_BUSY`，暂存写入仍保留。不注册 handler 则池满立即返回
+     `SDBUS_E_BUSY`。本示例无并发读者，正常运行不会触发回调。
 3. **快照（批量复制）**
    - `sdbus_read_batch` 将 tick 10 的版本复制到调用方缓冲；
      继续提交后 `sdbus_read` 读取最新版（tick 20），无跨调用 pin。
@@ -48,6 +53,6 @@ example: OK
 ## API 覆盖
 
 包含 `<sdbus/sdbus_ext.h>`（核心 API + 订阅/观测扩展）：`create /
-register_domain / register_points / freeze / write_frame / commit /
+register_domain / register_points / set_busy_handler / freeze / write_frame / commit /
 read_batch / read / sub_init /
 poll_copy / get_stats / dump / validate / destroy`。
