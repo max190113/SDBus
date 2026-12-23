@@ -41,10 +41,19 @@ back to a separate domain. Run it with `ctest --test-dir build -R '^example$' -V
 
 ## Build & test
 
+Tests and standalone schema generation need host Python 3 with
+[Jinja2 and jsonschema](tools/requirements.txt). Install them in your Python
+environment (a virtual environment works). PyYAML is optional for `.yaml` input.
+
 ```bash
+python3 -m pip install -r tools/requirements.txt
 cmake -S . -B build && cmake --build build -j
 cd build && ctest
 ```
+
+For cross builds, the generator still runs on the build host. Use
+`-DPython3_EXECUTABLE=/path/to/python3` to select an interpreter explicitly.
+Library-only builds and generated C code do not need Python.
 
 Flavors:
 
@@ -89,7 +98,7 @@ TSan is exercised by a standalone clang script (Ubuntu's gcc-9 lacks
 | `include/sdbus/` | public API (core and extension headers) |
 | `src/core/` | state machine / layout / pool / read-write / metrics |
 | `src/platform/` | porting layer: allocation hooks + narrow atomic interface |
-| `tools/gen_binding.py` | point tables (JSON/YAML) -> `const` layout tables + typed accessors |
+| `tools/gen_binding.py` | point tables (JSON/YAML) -> `const` layouts, typed domain messages and schema checks |
 | `tests/` | p0…p4s (unit / concurrency / whitebox), TSan case |
 | `examples/` | [simple/](examples/README.md) (in-process), [rtdb_proto/](examples/README.md) (cross-process mmap prototype) |
 | `scripts/` | TSan runner, static/dynamic size comparison |

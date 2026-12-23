@@ -20,8 +20,6 @@
     if (!(cond)) { printf("FAIL: %s (line %d)\n", msg, __LINE__); return 1; } \
 } while (0)
 
-static int g_view_cb_calls;
-static int g_view_cb_bad;
 static uint32_t g_commit_hook_calls;
 static uint64_t g_commit_hook_seq;
 static void commit_hook(uint64_t seq, void* udata)
@@ -30,16 +28,6 @@ static void commit_hook(uint64_t seq, void* udata)
     (*calls)++;
     g_commit_hook_calls++;
     g_commit_hook_seq = seq;
-}
-
-static void view_cb(const sdbus_view_t* vw, void* udata)
-{
-    (void)udata;
-    g_view_cb_calls++;
-    if (vw->n_points != 2) {
-        printf("FAIL: view n_points=%u\n", (unsigned)vw->n_points);
-        g_view_cb_bad = 1;
-    }
 }
 
 int main(void)
@@ -73,7 +61,6 @@ int main(void)
     CHECK(sdbus_sub_init(NULL, NULL, NULL, SDBUS_SUB_UPDATES, 0)
           == SDBUS_E_INVAL, "sub_init(NULL)");
     CHECK(sdbus_poll_copy(NULL, NULL, NULL, 0, NULL) == SDBUS_E_INVAL, "poll_copy(NULL)");
-    CHECK(sdbus_poll_view(NULL, NULL, NULL, NULL, NULL) == SDBUS_E_INVAL, "poll_view(NULL)");
     sdbus_get_stats(NULL, NULL);                     /* 防御 no-op */
     sdbus_dump(NULL, NULL);                          /* 防御 no-op */
     CHECK(sdbus_validate(NULL) == SDBUS_E_INVAL, "validate(NULL)");
@@ -161,16 +148,15 @@ int main(void)
           && v[0] == 100 && v[1] == 200 && meta.version.seq == 2
           && version.seq == 2, "read_batch");
 
-    /* 订阅：view 交付一次 → copy 追平（无新版不再交付） */
-    g_view_cb_calls = 0;
+    /* 订阅：交付一次，无新版不再交付。 */
     sdbus_poll_meta_t pm;
-    CHECK(sdbus_poll_view(b, &sub, view_cb, NULL, &pm) == SDBUS_OK
-          && pm.delivered == 1 && g_view_cb_calls == 1 && !g_view_cb_bad,
-          "poll_view");
     sdbus_poll_ent_t ent = { .dom = dom,
                              .req = { .value_buf = v, .value_cap = sizeof v,
                                       .ts_buf = ts, .ts_cap = 2,
                                       .quality_buf = q, .quality_cap = 2 } };
+    CHECK(sdbus_poll_copy(b, &sub, &ent, 1, &pm) == SDBUS_OK
+          && pm.delivered == 1 && ent.changed == 1 && pm.version.seq == 2,
+          "poll_copy delivery");
     CHECK(sdbus_poll_copy(b, &sub, &ent, 1, &pm) == SDBUS_OK
           && pm.delivered == 0 && ent.changed == 0, "poll_copy drained");
 

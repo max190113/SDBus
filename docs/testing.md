@@ -3,8 +3,13 @@
 ## 构建
 
 ```sh
+python3 -m pip install -r tools/requirements.txt
 cmake -B build && cmake --build build      # C11 或 GNU99，-Wall -Wextra -pedantic
 ```
+
+测试构建（含交叉编译）和 `scripts/size_check.sh` 在宿主运行点表生成器。
+`-DPython3_EXECUTABLE=/path/to/python3` 可指定 CMake 使用的解释器；
+直接运行脚本时使用 PATH 上的 `python3`。只构建库无需安装 Python 依赖。
 
 要求 CMake ≥ 3.16。源码中的 `include/sdbus/sdbus_cfg.h` 提供默认配置；
 CMake 将本次配置生成到 `build/generated/sdbus/sdbus_build_cfg.h`，
@@ -35,7 +40,7 @@ cd build && setarch $(uname -m) -R ctest --output-on-failure
 | p2_tsan | 同 p2 源码，TSan 复验 | TSan（clang，见下） |
 | p3 | 观测接口（stats/validate/dump/点名） | ASan + UBSan（含 LSan） |
 | p4s | 静态 schema 的注册拒绝、装配、读写和观测 | 宿主 ASan + UBSan / MCU |
-| test_config | 无生成头接入、自定义配置与编译期冲突拒绝 | 编译检查 |
+| test_config | 自定义配置、编译期冲突拒绝、点表结构校验和版本比较 | 编译 / 生成检查 |
 | test_mcu_alloc | MCU 分配/复用 8 字节对齐、超大请求和 64 位访问 | QEMU |
 | example | 单进程裸用示例 | 无 |
 

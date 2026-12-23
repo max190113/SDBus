@@ -34,6 +34,41 @@ tests/                       # 单测 + 压测，见 §10
 struct（对标 SunSpec 寄存器块）。ts/quality/新鲜度旁挂为平行数组，
 不混入值区——值区密度最优、直接承载寄存器语义、可 mmap。
 
+生成器按点表为每个域生成一个 packed 消息体。值字段紧排，`ts[]` 之前保留
+Core 的 0–3 字节对齐填充，`quality[]` 紧随其后；消息体不含下一域前的
+尾部填充。生成头逐字段断言偏移和大小；域索引使用 `X_<DOM>_DOMAIN_ID`，
+与消息大小和点下标后缀区分。点内省的 `value_off` 只供诊断，
+消费方按消息体字段名读写，不按偏移访问。
+
+```c
+demo_cellpack_msg_t msg DEMO_MSG_ALIGN = { 0 };
+sdbus_read_req_t req;
+/* 先检查 demo_check_cellpack(bus) == NULL，再绑定并检查各调用返回值。 */
+sdbus_status_t rc = demo_read_req_cellpack(&msg, &req);
+if (rc == SDBUS_OK)
+    rc = sdbus_read(bus, cell, &req, NULL);
+/* 读成功后直接访问 msg.p_cell_volt、msg.ts[DEMO_CELLPACK_CELL_VOLT_IDX] 等。
+ * 写侧可用 sdbus_replace_packed(bus, cell, &msg, DEMO_CELLPACK_VALUE_BYTES, ts, q)
+ * 写入值区；ts、q 是本次整域写入使用的统一元数据。 */
+```
+
+`*_read_req_*` 校验消息体地址的 4 字节对齐，确保 `ts_buf` 合法；packed
+数组的元素不保证对齐。不要把 packed 值字段的地址直接传给 DMA/SIMD 等
+要求对齐的接口。`*_check_*` 是逐域接线校验：比较该域的位置、名称、点数
+和声明顺序中的点名/类型，失败时返回第一个不一致的预期域名或 `域.点`。
+它不校验整个 bus，也不拒绝额外域。
+
+默认 `--unpack cast` 不生成转换函数。`--unpack func`（也可用
+`--unpack-domain cellpack=func` 覆盖单域）额外生成 pack/unpack，
+读写不含对齐填充的 `value_size + 5*N` 字节 blob。消息体和 blob 均为主机序，
+仅约定同架构部署；外部消费者应使用应用出口的只读编码器，不改变总线格式。
+
+生成头的 `*_SCHEMA_ID` 为规范化点表内容的 SHA-256。JSON/YAML 点表可添加
+整数 `version`（缺省为 0）；`python3 tools/gen_binding.py old.json --diff new.json`
+把已有域的点尾追加、末尾追加域分类为 `additive`，其余结构变更为 `breaking`。
+`breaking` 未严格增加版本号则构建检查失败。`additive` 是点表演进分类，
+**不**表示新旧消息体布局或 blob 可以互换。
+
 ```c
 typedef enum { SDBUS_T_BOOL, SDBUS_T_U16, SDBUS_T_I16, SDBUS_T_U32,
                SDBUS_T_I32, SDBUS_T_F32, SDBUS_T_F64, SDBUS_T_BLOB8 } sdbus_type_t;
@@ -460,7 +495,7 @@ freeze 时 key 全集已知 → 构建定长开地址表（构建期保证零冲
 - **P1** 单线程数据面：write/commit/read 数值正确，双 buffer 轮转
 - **P2** 并发：pin 协议 + 池 + T1~T6 T10（含 TSan CI 脚本）
 - **P3** 观测：stats/dump/validate + T11 + 示例（单进程裸用 example）——**已完成**（ctest 6/6；点名 blob、pinned_gap、分层自校验均落地）
-- **P4** 静态 schema：tools/gen_binding.py（JSON 必收/YAML 可选）+ freeze_static + T19 golden + 特化访问器——**已完成**（ctest 7/7；构建期生成 const 布局表，动态/静态两实现由 golden 逐字段互钉）；ENOTSUP 裁剪与链接器 GC 验证延后至 MCU 阶段
+- **P4** 静态 schema：tools/gen_binding.py（JSON 必收/YAML 可选）+ freeze_static + T19 golden + 类型化域消息体。构建期生成 const 布局表，动态/静态两实现由 golden 逐字段互钉。
 
 ## 12. 已定决策记录（原开放点，2026-11-30 全部拍板）
 
@@ -514,7 +549,7 @@ freeze 时 key 全集已知 → 构建定长开地址表（构建期保证零冲
    实现于 builder.c（安全底线校验：区间按序不重叠、不越 data_size、
    点尺寸和 == value_size、溢出回绕检测；types/pnames 零拷指向外部
    const，`static_layout` 标记位控制 destroy 不误释放），生成器
-   tools/gen_binding.py（JSON 零依赖必收 + PyYAML 在则收），golden
+   tools/gen_binding.py（JSON Schema 校验点表、Jinja2 渲染 C；YAML 可选），golden
    互钉见 T19。ENOTSUP 裁剪与 gc-sections 已在宿主机实测
    （test p4s：全库 -DSDBUS_CFG_STATIC_SCHEMA=1 编译 + ENOTSUP 契约 +
    静态路径全功能，ctest 第 8 项；scripts/size_check.sh：register 族与

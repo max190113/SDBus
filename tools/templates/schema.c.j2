@@ -1,0 +1,76 @@
+/* 自动生成（tools/gen_binding.py）— 勿手改。
+ * 布局与 builder.c:compute_layout 逐字段等价（T19 golden 钉死）。 */
+#include "{{ stem }}_schema.h"
+
+{% for dom in domains %}
+static const sdbus_domain_desc_t {{ dom.desc }} = { {{ dom.name | c_string }} };
+static const sdbus_type_t {{ dom.types }}[] = {
+    {{ dom.points | map(attribute="type_enum") | join(", ") }} };
+static const sdbus_point_desc_t {{ dom.point_descs }}[] = {
+{% for point in dom.points %}
+    { {{ point.name | c_string }}, {{ point.type_enum }} },
+{% endfor %}
+};
+static const char* const {{ dom.point_names }}[] = {
+    {{ dom.points | map(attribute="name") | map("c_string") | join(", ") }} };
+
+{% endfor %}
+static const sdbus_layout_dom_t {{ layout_domains }}[] = {
+{% for dom in domains %}
+    { {{ dom.name | c_string }}, {{ dom.points | length }}u, {{ dom.types }}, {{ dom.point_names }}, {{ dom.layout.value_off }}u, {{ dom.layout.value_size }}u, {{ dom.layout.ts_off }}u, {{ dom.layout.quality_off }}u },
+{% endfor %}
+};
+
+const sdbus_layout_t {{ layout }} = {
+    {{ domains | length }}u, {{ data_size }}u, {{ layout_domains }}
+};
+
+/* 动态模式便捷注册（Linux 运行期接入）；静态模式不用它 */
+sdbus_status_t {{ init }}(sdbus_t* bus)
+{
+    if (!bus) return SDBUS_E_INVAL;
+    for (uint32_t i = 0; i < {{ domains | length }}u; i++) {
+        static const struct { const sdbus_domain_desc_t* d;
+            const sdbus_point_desc_t* p; uint32_t n; } k[] = {
+{% for dom in domains %}
+            { &{{ dom.desc }}, {{ dom.point_descs }}, {{ dom.points | length }}u },
+{% endfor %}
+        };
+        sdbus_domain_t dom = sdbus_register_domain(bus, k[i].d);
+        if (!dom) return SDBUS_E_INVAL;
+        sdbus_status_t rc = sdbus_register_points(bus, dom, k[i].p, k[i].n);
+        if (rc) return rc;
+    }
+    return SDBUS_OK;
+}
+
+static const char* {{ check_domain }}(sdbus_t* bus, uint32_t id,
+                                const sdbus_layout_dom_t* expected,
+                                const char* const* point_labels)
+{
+    if (id >= sdbus_domain_count(bus)) return expected->name;
+    sdbus_domain_t dom = sdbus_domain_at(bus, id);
+    const char* name = sdbus_domain_name(bus, dom);
+    if (!name || strcmp(name, expected->name)) return expected->name;
+    for (uint32_t i = 0; i < expected->n_points; ++i) {
+        sdbus_point_info_t point;
+        if (sdbus_point_info(bus, dom, i, &point) != SDBUS_OK ||
+            !point.name || strcmp(point.name, expected->pnames[i]) ||
+            point.type != expected->types[i])
+            return point_labels[i];
+    }
+    return sdbus_domain_points(bus, dom) == expected->n_points
+           ? NULL : expected->name;
+}
+{% for dom in domains %}
+
+const char* {{ dom.check }}(sdbus_t* bus)
+{
+    static const char* const points[] = {
+{% for point in dom.points %}
+        {{ (dom.name ~ "." ~ point.name) | c_string }},
+{% endfor %}
+    };
+    return {{ check_domain }}(bus, {{ loop.index0 }}u, &{{ layout_domains }}[{{ loop.index0 }}], points);
+}
+{% endfor %}

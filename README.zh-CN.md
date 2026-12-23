@@ -34,10 +34,18 @@ sdbus_freeze(bus);                       /* → RUN，任意线程读 */
 
 ## 构建
 
+测试构建和独立运行生成器需要宿主 Python 3 及
+[Jinja2、jsonschema](tools/requirements.txt)，可安装在虚拟环境中。
+仅在输入 `.yaml` 点表时额外需要 PyYAML。
+
 ```bash
+python3 -m pip install -r tools/requirements.txt
 cmake -S . -B build && cmake --build build -j
 cd build && ctest
 ```
+
+交叉编译时生成器仍在构建宿主运行，可用 `-DPython3_EXECUTABLE=/path/to/python3`
+指定解释器。已生成的 C 代码和纯库构建不依赖 Python。
 
 平台由 toolchain 选择：宿主默认 port，Cortex-M3 使用
 `-DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-cortex-m3.cmake`。静态 schema 产品：
@@ -70,7 +78,7 @@ CMake 支持 `SDBUS_NAME_MAX`、`SDBUS_MAX_DOMAINS`、`SDBUS_POOL_N`、
 | `include/sdbus/` | 公共 API（核心头和扩展头） |
 | `src/core/` | 状态机 / 布局 / 池 / 读写 / 观测 |
 | `src/platform/` | port 层：分配钩子 + 原子窄接口（spec 03） |
-| `tools/gen_binding.py` | 点表（JSON/YAML）→ const 布局表 + 特化访问器 |
+| `tools/gen_binding.py` | 点表（JSON/YAML）→ const 布局表、域消息体、schema 校验 |
 | `tests/` | p0~p4p4s（单元/并发/白盒）、TSan 脚本用例 |
 | `examples/` | [simple/](examples/README.md)（单进程裸用）、[rtdb_proto/](examples/README.md)（跨进程 mmap 原型） |
 | `scripts/` | TSan 运行、静态/动态体积对比 |

@@ -33,10 +33,12 @@ SDBus/
 │   ├── bare/                    #   单进程裸用（P3 交付的最小样例）
 │   └── freshness/               #   新鲜度消费示范（last_dirty / valid_thru）
 ├── tools/
-│   └── gen_binding.py           #   点表→生成 .c/.h（特化访问器）；P3 后
+│   ├── gen_binding.py           #   点表→生成 .c/.h（布局表及域消息体）
+│   ├── point_table.schema.json  #   点表结构校验
+│   └── templates/              #   Jinja2 C 源文件与头文件模板
 ├── docs/spec/                   #   00 边界 / 01 API 模型 / 02 Core 设计 /
 │                                #   03 Port / 04 本文
-├── CMakeLists.txt               #   零依赖顶层构建；port 由编译期开关选择
+├── CMakeLists.txt               #   纯库构建无额外依赖；port 由编译期开关选择
 └── Makefile                     #   MCU 侧极简构建入口（可裁剪 tests/）
 ```
 
@@ -259,7 +261,7 @@ sdbus_t 实例                          池（pool_n 个，连续分配）
 1. **ABI 是防火墙，实现语言是可替换件**：C ABI 定死后，未来用任何
    语言重写 Core 内部都不影响使用者——语言选择不是一次性赌博。
 2. **热点是 memcpy + 3 个原子字**，不是类型分发：模板在热路径无物可优化。
-3. **编译期类型检查的正解是「点表→gen_binding→特化访问器」**：
+3. **类型化读写采用「点表→gen_binding→域消息体」**：
    点表本质是数据（寄存器表/IDL），不是语言类型系统；Core 内省 API
    （spec 02 §6）即 codegen 的输入。生成的 .h 保持 C++-clean，
    C++/Rust/Go 均经 C 头或 C ABI 消费，不设语言特化生成目标（§6a）。
@@ -277,7 +279,7 @@ codegen（protobuf/DBC/ASN.1 一系，工业界主流）与 C++ 模板——产�
 ```
 点表(数据) → tools/gen_binding.py
    └→ C/MCU：生成 .c+.h —— schema_init() 自动填表
-              + static inline 特化访问器（错型=编译错、零分支）
+              + packed 域消息体与接线校验
               （schema 固定时，freeze 布局/名字表亦可构建期算好生成
                const 表，固件砍掉 BUILD 期逻辑）
 ```
@@ -288,6 +290,8 @@ codegen（protobuf/DBC/ASN.1 一系，工业界主流）与 C++ 模板——产�
   却多一条要测的编译路径）。
 - Rust/Go：将来有真实需求时走 cgo/C-FFI 包生成的 C ABI，同样不经
   语言特化层。
+- 点表结构由 `tools/point_table.schema.json` 校验；Python 负责布局和符号检查，
+  Jinja2 模板只负责渲染 C。两项 Python 依赖均只用于构建期。
 
 Core 保留运行期注册 ABI 的硬理由：**动态 schema 部署**（Linux 侧新通道
 接入是运行期行为，无法 codegen）→ 编译期特化只能是 Core 之上的可选层。

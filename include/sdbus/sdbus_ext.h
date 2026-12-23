@@ -70,7 +70,7 @@ typedef struct {
     uint8_t          changed;/**< 出：相对本次 pin 的版本，该域自上次交付后更新 */
 } sdbus_poll_ent_t;
 
-/** poll 元数据（copy/view 共用）。 */
+/** 复制式 poll 元数据。 */
 typedef struct {
     sdbus_version_t version; /**< 本次判定版本（delivered=0 亦有值） */
     uint32_t delivered;      /**< 0 = 未到期或校验失败，游标未推进 */
@@ -95,57 +95,6 @@ typedef struct {
  */
 sdbus_status_t sdbus_poll_copy(sdbus_t* bus, sdbus_sub_t* sub,
                                sdbus_poll_ent_t* ents, size_t n,
-                               sdbus_poll_meta_t* meta);
-
-/**
- * 交付视图（poll_view 回调入参）：Core 数据与用户上下文（udata）
- * 分离；Core 拥有、@b 仅回调期内有效。
- */
-typedef struct {
-    /* 本次交付的版本身份 */
-    sdbus_domain_t  dom;         /**< 本切片所属域 */
-    sdbus_version_t version;     /**< 交付所用版本身份 */
-
-    /* 本版本内本域的只读切片（布局调用方注册时已知） */
-    const void*     value_buf;   /**< 域值区起点 */
-    const uint32_t* ts;          /**< 旁挂采集时刻 ts[n_points] */
-    const uint8_t*  quality;     /**< 旁挂逐点质量 quality[n_points] */
-    uint32_t        n_points;    /**< 本域点数（= sdbus_domain_points） */
-
-    /* 域级辅助判断（免去逐点扫描的常用判定） */
-    uint8_t worst_quality;       /**< 本切片最差点质量（逐点 min） */
-    uint8_t updated_this_seq;    /**< 1 = 本域在该版本更新；seq=0 时为 0 */
-    uint8_t changed;             /**< 1 = 本域自订阅上次成功交付后更新 */
-} sdbus_view_t;
-
-/**
- * @brief  作用域借用回调：fn 对每个关注域调用一次，收到该版本的
- *         只读视图 sdbus_view_t。
- * @param  view  只读视图；value/ts/quality 指向版本 buffer，回调返回
- *               即失活——把指针存出回调即违约。
- * @param  udata 调用方上下文（Core 原样透传，与 view 分离）。
- * @note   只应做纯内存操作（现场编码/复制）；阻塞（如发送）发生在
- *         返回后，无长持借用的口子。
- */
-typedef void (*sdbus_view_fn)(const sdbus_view_t* view, void* udata);
-
-/**
- * @brief  只读借用交付（作用域回调，spec 05 §3）：pin/逐关注域回调/
- *         unpin 在一次调用内闭环，借用存活期被 API 形状钉死，不
- *         产生句柄、无长持口子。
- * @param  fn    回调，非 NULL。
- * @param  udata 透传上下文。
- * @param  meta  可 NULL。
- * @retval SDBUS_OK       delivered=1 已回调交付（游标推进）/
- *                        delivered=0 未到期
- * @retval SDBUS_E_INVAL  fn 为 NULL 或契约违反（含跨代旧游标）
- * @retval SDBUS_E_NOTRUN pin 期间被 deactivate（§7a）
- * @note   校验先于 pin；未到期不调 fn、游标不动；fn 全部返回后才
- *         推进 last_seq 并解 pin。每个视图分别给出 updated_this_seq
- *         与 changed。
- */
-sdbus_status_t sdbus_poll_view(sdbus_t* bus, sdbus_sub_t* sub,
-                               sdbus_view_fn fn, void* udata,
                                sdbus_poll_meta_t* meta);
 
 /* ---- 观测（P3） ---- */

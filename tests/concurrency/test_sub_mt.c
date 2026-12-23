@@ -3,8 +3,8 @@
  * 背景：p2/TSan 覆盖的是"单写者 + snapshot 读者"协议；订阅是另一条
  * 读者路径（pin → 判定/掩码 → 交付 → unpin，游标在调用方存储），
  * 此前零并发压测。本用例补齐：
- *   T-sub1 并发 poll_view × 并发 poll_copy × 写者 commit（TSan 主战场）
- *   T-sub2 帧内金丝雀一致（4 点同值，借用/复制两条路径都验）
+ *   T-sub1 多读者并发 poll_copy × 写者 commit
+ *   T-sub2 帧内金丝雀一致（4 点同值）
  *   T-sub3 交付值与 seq 严格对应（value == BASE + seq：交付的确实是
  *          该 seq 的完整版本，无撕裂、无跨版本混合）
  *   T-sub4 每个游标交付 seq 严格递增（游标推进不回退）
@@ -31,8 +31,6 @@ static _Atomic int g_ready = 0;
                    atomic_fetch_add(&g_fail, 1); } } while (0)
 
 #define NREAD 6
-#define NVIEW 4
-#define NCOPY 2
 #define NTICK 1024
 #define NBASE ((uint16_t)1000)
 #define NCAN  4
@@ -57,9 +55,9 @@ static sdbus_t* build_bus(void)
 
 /* ---- 读者线程上下文（每线程私有；last_seq 无竞争） ---- */
 typedef struct {
-    int            idx;      /* 路径内编号（打印用） */
+    int            idx;      /* 读者编号（打印用） */
     sdbus_t*       bus;
-    sdbus_domain_t dom;      /* copy 路径按域取；view 路径 interest=NULL */
+    sdbus_domain_t dom;
     uint64_t       last_seq; /* 游标单调检查 */
 } rd_t;
 
@@ -75,71 +73,6 @@ static void verify(uint64_t seq, const uint16_t* v, const char* path, int who,
                v[0], v[1], v[2], v[3], line);
         atomic_fetch_add(&g_fail, 1);
     }
-}
-
-/* 帧内一致（借用期校验，纯内存读；n_points 以域实际点数界走） */
-static inline int coherent(const uint16_t* v, uint32_t n)
-{
-    return n >= NCAN && v[1] == v[0] && v[2] == v[0] && v[3] == v[0];
-}
-
-/* view 回调：借用只在回调期内有效 —— 只做纯内存读取。
- * 方案 B 后 seq 随视图入参：值-版本对应可在回调内当场校验。 */
-static void view_cb(const sdbus_view_t* vw, void* udata)
-{
-    rd_t* rd = udata;
-    if (!coherent((const uint16_t*)vw->value_buf, vw->n_points)) {
-        printf("FAIL: view torn (coherence, l%d)\n", __LINE__);
-        atomic_fetch_add(&g_fail, 1);
-    }
-    /* 版本身份经视图直读：seq 对应的值可当场校验（方案 B 的收益） */
-    verify(vw->version.seq, (const uint16_t*)vw->value_buf, "view", rd->idx,
-           __LINE__);
-}
-
-static void* view_thr(void* p)
-{
-    rd_t* rd = p;
-    sdbus_sub_t sub;
-    if (sdbus_sub_init(rd->bus, &sub, NULL, SDBUS_SUB_UPDATES, 0)
-        != SDBUS_OK) {
-        atomic_fetch_add(&g_fail, 1);
-        return NULL;
-    }
-    atomic_fetch_add(&g_ready, 1);
-    while (!atomic_load(&g_done) && atomic_load(&g_fail) == 0) {
-        sdbus_poll_meta_t pm;
-        if (sdbus_poll_view(rd->bus, &sub, view_cb, rd, &pm) != SDBUS_OK) {
-            atomic_fetch_add(&g_fail, 1);
-            return NULL;
-        }
-        if (pm.delivered) {
-            /* 帧一致 + 值-版本对应已在 cb 内验证；这里只查游标单调 */
-            if (pm.version.seq <= rd->last_seq) {
-                printf("FAIL: view[%d] seq regress %llu -> %llu\n",
-                       rd->idx, (unsigned long long)rd->last_seq,
-                       (unsigned long long)pm.version.seq);
-                atomic_fetch_add(&g_fail, 1);
-                return NULL;
-            }
-            rd->last_seq = pm.version.seq;
-        }
-        sched_yield();
-    }
-    /* T-sub5 末态排空：退出主循环仅因 g_done（写者已停、无新版本），
-     * poll 至 !delivered 即追平；订阅一次 poll 跳最新版，通常一两轮
-     * 即收敛，64 为防御上限（真未追平由终局精确断言兜底）。 */
-    for (int guard = 0; guard < 64 && atomic_load(&g_fail) == 0; guard++) {
-        sdbus_poll_meta_t pm;
-        if (sdbus_poll_view(rd->bus, &sub, view_cb, rd, &pm) != SDBUS_OK
-            || (pm.delivered && pm.version.seq <= rd->last_seq)) {
-            atomic_fetch_add(&g_fail, 1);
-            return NULL;
-        }
-        if (!pm.delivered) break;
-        rd->last_seq = pm.version.seq;
-    }
-    return NULL;
 }
 
 static void* copy_thr(void* p)
@@ -178,7 +111,7 @@ static void* copy_thr(void* p)
         }
         sched_yield();
     }
-    /* T-sub5 末态排空：同 view_thr，poll 至 !delivered 即追平 */
+    /* T-sub5 末态排空：poll 至 !delivered 即追平 */
     for (int guard = 0; guard < 64 && atomic_load(&g_fail) == 0; guard++) {
         uint16_t v[NCAN]; uint32_t ts[NCAN]; uint8_t q[NCAN];
         sdbus_poll_ent_t ent = {
@@ -211,10 +144,8 @@ int main(void)
     rd_t rd[NREAD];
     int spawned = 0;
     for (int i = 0; i < NREAD; i++) {
-        rd[i] = (rd_t){ .idx = i < NVIEW ? i : i - NVIEW,
-                        .bus = b, .dom = can, .last_seq = 0 };
-        if (pthread_create(&th[i], NULL, i < NVIEW ? view_thr : copy_thr,
-                           &rd[i]) != 0) {
+        rd[i] = (rd_t){ .idx = i, .bus = b, .dom = can, .last_seq = 0 };
+        if (pthread_create(&th[i], NULL, copy_thr, &rd[i]) != 0) {
             CHECK(0, "spawn reader");
             break;
         }

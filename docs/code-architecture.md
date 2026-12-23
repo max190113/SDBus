@@ -12,7 +12,7 @@ flowchart LR
     B -->|commit: gap-copy + 发布| F[front 缓冲 已发布]
     F -->|core_pin epoch 双校验| R[读者 N 个]
     F -->|read_batch 批量复制| S[快照]
-    F -->|poll_copy/poll_view| SB[订阅者]
+    F -->|poll_copy| SB[订阅者]
 ```
 
 一次"拍"（tick）= 写线程对 staging 打点 → `commit` 原子翻新 front → 所有读者在
@@ -32,9 +32,12 @@ src/core/           核心逻辑，不碰平台，不安装不外泄 internal �
   observe.c         内省与观测：get_stats/validate/dump
   sdbus_internal.h  全部核心数据结构（只许 core 内部 include）
 src/platform/       Port 层：plat_default（宿主）/ plat_mcu（裸机）/ sdbus_atomic.h
-tools/              gen_binding.py：schema JSON → 静态布局表
+tools/              gen_binding.py：schema JSON → 静态布局表 / 域消息体 / 接线校验
 tests/              unit（单线程）/ concurrency（多线程）/ mcu / bench
 ```
+
+`tools/point_table.schema.json` 定义点表结构，`tools/templates/` 用 Jinja2
+渲染 C 产物；布局和符号冲突检查留在 Python 层，Core 不依赖这些工具。
 
 分仓纪律与 spec 03 O1 对应：**public 头不含内部结构**、**internal 头不被平台层依赖**、
 平台层只依赖 `sdbus_plat.h`（20 行契约）+ `sdbus_atomic.h`（原子窄接口）。
@@ -159,7 +162,8 @@ flowchart LR
   - PERIODIC：整数除法相位 `q = (seq − base_seq) / every_n`，`due = q_now > q_last`；
 - 交付从**同一次 pin 的版本**拷出：版本一致、不补发中间版本（跳拍合并）、成功才推进游标；
 - 校验全部先于 pin（与 commit E_BUSY 同纪律），失败零副作用游标不动；
-- poll_view 借用回调把存活期钉死在调用内，三层新鲜信号 `changed / updated_this_seq / worst_quality`。
+- 读者只得到调用方持有的副本；Core 内部的 pin 不出调用。订阅交付项提供
+  `changed`，当前版本的更新状态看读元数据，最差质量由生成层对消息体计算。
 
 ## 7. 必读协议四：快照与 deactivate（`reader.c` + `instance.c`）
 
@@ -234,17 +238,18 @@ Day 2 建立"生命周期直觉"（§7-§8 对应）：
 | freeze_static==动态 golden | `unit/test_p4.c` T19 |
 | 状态机/伪 handle | `unit/test_p0.c` |
 | 观测竞争回归 | `concurrency/test_stats_race.c` |
-| 全部错误/边界守卫 | `unit/test_p6.c`（770/780=98% 行覆盖主贡献者） |
+| 全部错误/边界守卫 | `unit/test_p6.c`（当前总行覆盖 797/825=96% 的主要贡献者） |
 
 ## 11. 构建与验证入口
 
 ```bash
+python3 -m pip install -r tools/requirements.txt
 cmake -S . -B build && cmake --build build -j8   # 宿主默认 ASan+UBSan
-cd build && ctest                                 # 15 target 全跑
+cd build && ctest                                 # 全部测试目标
 # 覆盖率（必须 setarch：WSL2 高熵 ASLR 会让 ASan shadow memory 失败）
 cmake -S . -B build-cov -DCMAKE_C_FLAGS="--coverage -g -O0"
 setarch $(uname -m) -R ctest --test-dir build-cov
-python3 scripts/covagg.py                        # 行覆盖汇总（当前 770/780 = 98%）
+python3 scripts/covagg.py                        # 行覆盖汇总（当前 797/825 = 96%）
 bash scripts/run_tsan.sh                          # TSan（clang，独立 flag）
 cmake -S . -B build-cm3 -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-cortex-m3.cmake   # 裸机矩阵
 ```

@@ -137,35 +137,52 @@ static void t19_golden(void)
     sdbus_destroy(c);
 }
 
-/* ---- 生成代码端到端：特化访问器 + 观测联动 ---- */
+/* ---- 生成代码端到端：消息体、接线校验与观测 ---- */
 static void t_generated_code(void)
 {
     sdbus_t* b = sdbus_create(&(sdbus_config_t){ .pool_n = 4 });
-    CHECK(sdbus_freeze_static(b, &sdbus_schema_demo) == SDBUS_OK, "gc freeze");
-    sdbus_domain_t cell = sdbus_domain_at(b, DEMO_DOM_CELLPACK);
-    sdbus_domain_t pwr  = sdbus_domain_at(b, DEMO_DOM_POWER);
+    CHECK(sdbus_schema_demo_init(b) == SDBUS_OK, "gc register generated schema");
+    CHECK(sdbus_freeze(b) == SDBUS_OK, "gc freeze");
+    sdbus_domain_t cell = sdbus_domain_at(b, DEMO_CELLPACK_DOMAIN_ID);
+    sdbus_domain_t pwr  = sdbus_domain_at(b, DEMO_POWER_DOMAIN_ID);
     CHECK(cell && pwr, "gc domain_at by generated id");
 
-    /* 写满三点 + 提交（I16 负温走负值路径） */
-    sdbus_wr_ent_t e[3] = {
-        { .index = 0, .type = SDBUS_T_U16, .val.u16 = 3210, .ts = 1, .quality = 3 },
-        { .index = 1, .type = SDBUS_T_I16, .val.i16 = -40,  .ts = 1, .quality = 3 },
-        { .index = 2, .type = SDBUS_T_U16, .val.u16 = 77,   .ts = 1, .quality = 3 },
+    CHECK(!demo_check_cellpack(b) && !demo_check_power(b), "gc live schema matches");
+    demo_cellpack_msg_t written = {
+        .p_cell_volt = 3210, .p_cell_temp = -40, .p_soc = 77,
     };
-    CHECK(sdbus_write_frame(b, cell, e, 3) == SDBUS_OK, "gc write");
+    CHECK(sdbus_replace_packed(b, cell, &written, DEMO_CELLPACK_VALUE_BYTES,
+                               42, 3) == SDBUS_OK, "gc replace from message");
     CHECK(sdbus_commit(b) == SDBUS_OK, "gc commit");
 
-    uint8_t vb[64]; uint32_t ts[8]; uint8_t q[8];
-    sdbus_read_req_t rq = { .value_buf = vb, .value_cap = sizeof vb,
-                            .ts_buf = ts, .ts_cap = 8,
-                            .quality_buf = q, .quality_cap = 8 };
+    demo_cellpack_msg_t received DEMO_MSG_ALIGN = { 0 };
+    sdbus_read_req_t rq = { 0 };
+    CHECK(demo_read_req_cellpack(&received, &rq) == SDBUS_OK, "gc bind output");
     sdbus_read_meta_t m;
     CHECK(sdbus_read(b, cell, &rq, &m) == SDBUS_OK, "gc read");
-    CHECK(sdbusd_cellpack_cell_volt(vb) == 3210, "gc accessor u16");
-    CHECK(sdbusd_cellpack_cell_temp(vb) == -40,   "gc accessor i16 neg");
-    CHECK(sdbusd_cellpack_soc(vb) == 77,          "gc accessor soc");
+    CHECK(received.p_cell_volt == 3210 && received.p_cell_temp == -40 &&
+          received.p_soc == 77, "gc values copied directly into message");
+    CHECK(received.ts[DEMO_CELLPACK_CELL_TEMP_IDX] == 42 &&
+          received.quality[DEMO_CELLPACK_SOC_IDX] == 3, "gc sidecar copy");
+    received.quality[DEMO_CELLPACK_CELL_TEMP_IDX] = 1;
+    CHECK(demo_worst_quality_cellpack(&received) == 1, "gc minimum quality");
 
-    /* 访问器内嵌偏移 == point_info 报信偏移（生成器 ↔ 运行时互检） */
+    uint8_t blob[DEMO_CELLPACK_BLOB_BYTES];
+    const uint32_t expected_ts = 42;
+    demo_pack_cellpack(blob, &received);
+    CHECK(memcmp(blob + DEMO_CELLPACK_VALUE_BYTES, &expected_ts, sizeof expected_ts) == 0 &&
+          blob[sizeof blob - 2] == 1, "gc blob omits timestamp alignment padding");
+    demo_cellpack_msg_t decoded;
+    demo_unpack_cellpack(&decoded, blob);
+    CHECK(decoded.p_cell_temp == -40 && decoded.ts[2] == 42 &&
+          demo_worst_quality_cellpack(&decoded) == 1, "gc unpack preserves fields");
+
+    uint8_t unaligned[sizeof received + 1] DEMO_MSG_ALIGN;
+    sdbus_read_req_t bad = { 0 };
+    CHECK(demo_read_req_cellpack((demo_cellpack_msg_t*)(unaligned + 1), &bad)
+              == SDBUS_E_INVAL && !bad.value_buf, "gc reject unaligned destination");
+
+    /* point_info 继续报告诊断偏移。 */
     sdbus_point_info_t info;
     CHECK(sdbus_point_info(b, cell, 0, &info) == SDBUS_OK
           && info.value_off == 0, "gc off via API==gen[0]");
@@ -185,11 +202,33 @@ static void t_generated_code(void)
     sdbus_destroy(b);
 }
 
+static void t_schema_mismatch(void)
+{
+    sdbus_t* b = sdbus_create(&(sdbus_config_t){ 0 });
+    CHECK(b != NULL, "mismatch create");
+    if (!b) return;
+    sdbus_domain_t cell = sdbus_register_domain(b,
+        &(sdbus_domain_desc_t){ .name = "cellpack" });
+    const sdbus_point_desc_t shifted[] = {
+        { "cell_temp", SDBUS_T_I16 }, { "cell_volt", SDBUS_T_U16 },
+        { "soc", SDBUS_T_U16 },
+    };
+    CHECK(cell && sdbus_register_points(b, cell, shifted, 3) == SDBUS_OK &&
+          sdbus_freeze(b) == SDBUS_OK, "mismatch build reordered live schema");
+    const char* mismatch = demo_check_cellpack(b);
+    CHECK(mismatch && strcmp(mismatch, "cellpack.cell_volt") == 0,
+          "mismatch identifies first reordered point");
+    mismatch = demo_check_power(b);
+    CHECK(mismatch && strcmp(mismatch, "power") == 0, "mismatch identifies missing domain");
+    sdbus_destroy(b);
+}
+
 int main(void)
 {
     t19_golden();
     t_static_contract();
     t_generated_code();
+    t_schema_mismatch();
 
     if (g_fail) { printf("%d FAILURES\n", g_fail); return 1; }
     printf("P4 tests: all passed\n");

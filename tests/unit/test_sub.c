@@ -1,8 +1,8 @@
 /* SDBus 订阅与 poll 测试（spec 05 §3）
- * 覆盖：更新/周期两种模式的到期判定、复制/借用两种交付、同值写入
+ * 覆盖：更新/周期两种模式的到期判定、复制交付、同值写入
  * 仍算更新、跳拍合并（不补发中间版本）、非关注域不触发、空 commit
  * 不触发更新订阅、校验零副作用（游标不动）、deactivate 后停止 poll、
- * 作用域借用返回后不持有池版本。 */
+ * 复制返回后不持有池版本。 */
 #include <sdbus/sdbus_ext.h>
 #include <stdio.h>
 #include <string.h>
@@ -265,101 +265,30 @@ static void t_periodic(sdbus_t* b, sdbus_domain_t A)
     CHECK(mt.version.seq == base + 6, "latest version");
 }
 
-/* ---- 作用域借用（方案 A）：poll_view 回调交付，pin 在调用内闭环 ---- */
-typedef struct {
-    uint32_t hits;
-    uint32_t bad;       /* 视图判定字段异常计数 */
-    uint32_t changed_hits;
-    uint32_t updated_hits;
-    char     last_name[SDBUS_NAME_MAX];
-    uint32_t vals[8];   /* 按域名首字母 'A'..'H' 存各域首点值 */
-} view_ctx_t;
-
-static sdbus_t* bus_ref;  /* 回调内 dom → 名字 的查名入口（仅测试用） */
-
-static void view_cb(const sdbus_view_t* vw, void* ud)
+static void t_cursor_validation(sdbus_t* b, sdbus_sub_t* sub)
 {
-    view_ctx_t* c = ud;
-    c->hits++;
-    const char* nm = sdbus_domain_name(bus_ref, vw->dom);
-    if (nm) {
-        snprintf(c->last_name, sizeof c->last_name, "%s", nm);
-        if (nm[0] >= 'A' && nm[0] <= 'H')
-            memcpy(&c->vals[nm[0] - 'A'], vw->value_buf, 4);
-    }
-    if (vw->changed) c->changed_hits++;
-    if (vw->updated_this_seq) c->updated_hits++;
-    if (vw->n_points == 0 || vw->changed > 1 || vw->updated_this_seq > 1)
-        c->bad++;
-}
-
-static void t_view(sdbus_t* b, sdbus_domain_t A, sdbus_sub_t* old_sub)
-{
-    bus_ref = b;   /* 回调内 dom→名字 查名入口（仅测试用） */
-    sdbus_sub_t sv;
-    CHECK(sub_all(b, &sv, SDBUS_SUB_UPDATES, 0) != NULL, "sub for view");
-
-    CHECK(wr_u32(b, A, 0, 66) == SDBUS_OK && sdbus_commit(b) == SDBUS_OK,
-          "commit for view");
-    sdbus_poll_meta_t mt;
-    view_ctx_t vc = { .hits = 0 };
-    CHECK(sdbus_poll_view(b, &sv, view_cb, &vc, &mt) == SDBUS_OK,
-          "scoped view call");
-    CHECK(mt.delivered == 1 && vc.hits == 3,
-          "one callback per interested domain");
-    CHECK(vc.changed_hits == 1 && vc.updated_hits == 1,
-          "view distinguishes since-delivery changes from current-version updates");
-    CHECK(strcmp(vc.last_name, "C") == 0,
-          "last callback is highest domain id in iter order");
-
-    /* 回调内按布局直读片段：借 A 域的 value 区第一个 u32 == 66
-     * （用直接指针验证——回调传的就是版本 buffer
-     * 内本域切片；此处由 cb 捕获 A 的值） */
-    CHECK(vc.vals[0] == 66 && mt.version.seq != 0,
-          "A slice content read in-cb");
-
-    /* 游标已推进：同 seq 不再交付（也不调 fn） */
-    vc = (view_ctx_t){ .vals = { 0 } };
-    CHECK(sdbus_poll_view(b, &sv, view_cb, &vc, &mt) == SDBUS_OK &&
-          mt.delivered == 0 && vc.hits == 0, "no re-view same seq");
-
-    CHECK(wr_u32(b, A, 0, 77) == SDBUS_OK && sdbus_commit(b) == SDBUS_OK,
-          "commit for view2");
-    vc = (view_ctx_t){ .vals = { 0 } };
-    CHECK(sdbus_poll_view(b, &sv, view_cb, &vc, &mt) == SDBUS_OK &&
-          mt.delivered == 1 && vc.vals[0] == 77, "re-view next seq");
-    CHECK(sdbus_poll_view(b, &sv, NULL, NULL, &mt) == SDBUS_E_INVAL, "fn NULL");
-
-    /* sub_init 失败零副作用：非法 interest 值不得清零已有有效订阅 */
-    sdbus_sub_t saved = sv;
+    sdbus_sub_t saved = *sub;
     uint8_t bad_int[3] = { 0, 2, 0 };
-    CHECK(sdbus_sub_init(b, &sv, bad_int, SDBUS_SUB_UPDATES, 0) == SDBUS_E_INVAL,
+    CHECK(sdbus_sub_init(b, sub, bad_int, SDBUS_SUB_UPDATES, 0) == SDBUS_E_INVAL,
           "sub_init invalid interest fails");
-    CHECK(memcmp(&sv, &saved, sizeof sv) == 0,
-          "sub_init failure preserves existing sub");
+    CHECK(memcmp(sub, &saved, sizeof saved) == 0,
+          "sub_init failure preserves existing cursor");
 
-    /* 世代失效由这里顺手验证（old_sub 传自 t_view 前一个用例）：
-     * poll 一律 E_INVAL，不解释旧代游标 */
-    (void)old_sub;
-}
-
-typedef struct {
-    uint8_t a_changed;
-    uint8_t a_updated;
-    uint8_t b_changed;
-    uint8_t b_updated;
-} change_ctx_t;
-
-static void change_cb(const sdbus_view_t* view, void* udata)
-{
-    change_ctx_t* ctx = udata;
-    const char* name = sdbus_domain_name(bus_ref, view->dom);
-    if (name && name[0] == 'A') {
-        ctx->a_changed = view->changed;
-        ctx->a_updated = view->updated_this_seq;
-    } else if (name && name[0] == 'B') {
-        ctx->b_changed = view->changed;
-        ctx->b_updated = view->updated_this_seq;
+    sdbus_t* other = build(4);
+    CHECK(other != NULL, "build a second bus");
+    if (other) {
+        float c = 0;
+        sdbus_poll_ent_t ents[] = {
+            { .dom = sdbus_lookup_domain(other, "A"), .req = req_a() },
+            { .dom = sdbus_lookup_domain(other, "B"), .req = req_b() },
+            { .dom = sdbus_lookup_domain(other, "C"),
+              .req = { .value_buf = &c, .value_cap = sizeof c } },
+        };
+        CHECK(sdbus_poll_copy(other, sub, ents, 3, NULL) == SDBUS_E_INVAL,
+              "poll rejects a cursor from another instance");
+        CHECK(memcmp(sub, &saved, sizeof saved) == 0,
+              "cross-instance poll preserves cursor");
+        sdbus_destroy(other);
     }
 }
 
@@ -368,27 +297,31 @@ static void t_changed_semantics(void)
     sdbus_t* b = build(4);
     CHECK(b != NULL, "build for changed semantics");
     if (!b) return;
-    bus_ref = b;
-
     sdbus_domain_t A = sdbus_lookup_domain(b, "A");
     sdbus_domain_t B = sdbus_lookup_domain(b, "B");
     sdbus_sub_t sub;
-    CHECK(sub_all(b, &sub, SDBUS_SUB_UPDATES, 0) != NULL,
+    const uint8_t interest[] = { 1, 1, 0 };
+    CHECK(sdbus_sub_init(b, &sub, interest, SDBUS_SUB_UPDATES, 0) == SDBUS_OK,
           "sub for changed semantics");
     CHECK(wr_u32(b, A, 0, 1) == SDBUS_OK && sdbus_commit(b) == SDBUS_OK,
           "commit A without polling");
     CHECK(wr_u16(b, B, 2) == SDBUS_OK && sdbus_commit(b) == SDBUS_OK,
           "commit B before polling");
 
-    change_ctx_t ctx = { 0 };
+    sdbus_poll_ent_t ents[] = { { .dom = A, .req = req_a() },
+                               { .dom = B, .req = req_b() } };
     sdbus_poll_meta_t meta;
-    CHECK(sdbus_poll_view(b, &sub, change_cb, &ctx, &meta) == SDBUS_OK &&
-          meta.delivered == 1, "poll accumulated changes");
-    CHECK(ctx.a_changed == 1 && ctx.a_updated == 0 &&
-          ctx.b_changed == 1 && ctx.b_updated == 1,
+    CHECK(sdbus_poll_copy(b, &sub, ents, 2, &meta) == SDBUS_OK &&
+          meta.delivered == 1 && ents[0].changed && ents[1].changed,
+          "poll accumulates changes across both commits");
+    sdbus_read_meta_t a, b_info;
+    sdbus_read_batch_ent_t batch[] = { { A, ents[0].req, &a },
+                                      { B, ents[1].req, &b_info } };
+    sdbus_version_t version;
+    CHECK(sdbus_read_batch(b, batch, 2, &version) == SDBUS_OK &&
+          version.seq == meta.version.seq && !a.updated_this_seq &&
+          b_info.updated_this_seq,
           "changed-since-delivery differs from updated-in-current-version");
-
-    bus_ref = NULL;
     sdbus_destroy(b);
 }
 
@@ -437,27 +370,28 @@ static void t_high_domain_id(void)
 #endif
 }
 
-/* 作用域 view 返回后不持有池版本，可继续提交。 */
-static void t_slow_borrow(void)
+static void t_copy_releases_pool(void)
 {
     sdbus_t* b3 = sdbus_create(&(sdbus_config_t){ .pool_n = 3 });
     CHECK(b3 != NULL, "create pool3");
-    bus_ref = b3;
     sdbus_domain_t D = sdbus_register_domain(b3,
         &(sdbus_domain_desc_t){ .name = "D" });
     CHECK(D && sdbus_register_points(b3, D, k_d, 1) == SDBUS_OK &&
           sdbus_freeze(b3) == SDBUS_OK, "freeze pool3");
     sdbus_sub_t s3;
     CHECK(sub_all(b3, &s3, SDBUS_SUB_UPDATES, 0) != NULL, "sub pool3");
+    uint16_t value = 0;
+    sdbus_poll_ent_t ent = {
+        .dom = D, .req = { .value_buf = &value, .value_cap = sizeof value },
+    };
     for (int i = 1; i <= 20; i++) {
         CHECK(wr_u16(b3, D, (uint16_t)i) == SDBUS_OK &&
-              sdbus_commit(b3) == SDBUS_OK, "commit after scoped view");
+              sdbus_commit(b3) == SDBUS_OK, "commit after copy");
         sdbus_poll_meta_t mt;
-        view_ctx_t vc = { .vals = { 0 } };
-        CHECK(sdbus_poll_view(b3, &s3, view_cb, &vc, &mt) == SDBUS_OK &&
-              mt.delivered == 1 && mt.version.seq == (uint64_t)i, "view delivery");
+        CHECK(sdbus_poll_copy(b3, &s3, &ent, 1, &mt) == SDBUS_OK &&
+              mt.delivered == 1 && mt.version.seq == (uint64_t)i &&
+              value == (uint16_t)i, "copy delivery");
     }
-    bus_ref = NULL;
     sdbus_destroy(b3);
 }
 
@@ -469,9 +403,6 @@ static void t_generation(sdbus_t* b, sdbus_sub_t* old)
     sdbus_poll_meta_t mt;
     CHECK(sdbus_poll_copy(b, old, NULL, 0, &mt) == SDBUS_E_NOTRUN,
           "poll after deactivate E_NOTRUN");
-    view_ctx_t vc = { .vals = { 0 } };
-    CHECK(sdbus_poll_view(b, old, view_cb, &vc, &mt) == SDBUS_E_NOTRUN,
-          "poll view after deactivate E_NOTRUN");
     CHECK(sdbus_sub_init(b, old, NULL, SDBUS_SUB_UPDATES, 0) == SDBUS_E_NOTRUN,
           "cannot initialize sub after deactivate");
     CHECK(memcmp(old, &saved, sizeof saved) == 0,
@@ -494,11 +425,11 @@ int main(void)
     sdbus_sub_t sv_for_gen;
     CHECK(sub_all(b, &sv_for_gen, SDBUS_SUB_UPDATES, 0) != NULL,
           "old sub for gen test");
-    t_view(b, A, &sv_for_gen);
+    t_cursor_validation(b, &sv_for_gen);
     t_generation(b, &sv_for_gen);
     t_changed_semantics();
     t_high_domain_id();
-    t_slow_borrow();
+    t_copy_releases_pool();
 
     sdbus_destroy(b);
 

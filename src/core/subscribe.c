@@ -70,13 +70,16 @@ static sdbus_status_t poll_entry(sdbus_t* bus, const sdbus_sub_t* sub)
 }
 
 static int has_changes(const sdbus_t* bus, const sdbus_sub_t* sub,
-                       const sdbuf_t* b)
+                       const sdbuf_t* b, sdbus_poll_ent_t* ents, size_t n)
 {
-    for (size_t i = 0; i < bus->n_domains; i++)
-        if (sub->interest[i] &&
-            sdbuf_dseq_get(b, bus->data_size, i) > sub->last_seq)
-            return 1;
-    return 0;
+    int any_changed = 0;
+    for (size_t k = 0; k < n; k++) {
+        int changed = sdbuf_dseq_get(b, bus->data_size, ents[k].dom->id)
+                      > sub->last_seq;
+        ents[k].changed = (uint8_t)changed;
+        any_changed |= changed;
+    }
+    return any_changed;
 }
 
 /* pin 后统一判定到期，并写入 poll 级元数据 */
@@ -138,14 +141,7 @@ sdbus_status_t sdbus_poll_copy(sdbus_t* bus, sdbus_sub_t* sub,
     if (!b) return SDBUS_E_NOTRUN;          /* pin 期间被 deactivate（§7a） */
 
     const uint64_t seq = sdbus_a_load_rlx64(&b->seq);
-    int any_changed = 0;
-    for (size_t k = 0; k < n; k++) {
-        int changed = sdbuf_dseq_get(b, bus->data_size, ents[k].dom->id)
-                      > sub->last_seq;
-        ents[k].changed = (uint8_t)changed;
-        any_changed |= changed;
-    }
-
+    int any_changed = has_changes(bus, sub, b, ents, n);
     int due = judge_due(sub, b, seq, any_changed, meta);
     if (!due) { sdbus_core_unpin(b); return SDBUS_OK; }   /* 游标不动 */
 
@@ -153,60 +149,6 @@ sdbus_status_t sdbus_poll_copy(sdbus_t* bus, sdbus_sub_t* sub,
      * 拷出不可能失败（容量已校验）→ 成功交付推进 last_seq */
     for (size_t k = 0; k < n; k++)
         sdbus_core_copy_out(bus, ents[k].dom, b, &ents[k].req, NULL);
-    sub->last_seq = seq;
-    sdbus_core_unpin(b);
-    return SDBUS_OK;
-}
-
-/* ---- 只读借用交付（作用域回调，方案 A 2026-12-06）：pin 在本次
- * 调用内闭环，借用存活期被 API 形状钉死，不产生句柄、无长持口子 ---- */
-sdbus_status_t sdbus_poll_view(sdbus_t* bus, sdbus_sub_t* sub,
-                               sdbus_view_fn fn, void* udata,
-                               sdbus_poll_meta_t* meta)
-{
-    sdbus_status_t rc = poll_entry(bus, sub);
-    if (rc) return rc;
-    if (!fn) return SDBUS_E_INVAL;
-
-    uint32_t retries = 0;
-    sdbuf_t* b = sdbus_core_pin(bus, &retries);
-    if (!b) return SDBUS_E_NOTRUN;          /* pin 期间被 deactivate（§7a） */
-
-    const uint64_t seq = sdbus_a_load_rlx64(&b->seq);
-    int any_changed = sub->mode == SDBUS_SUB_UPDATES && has_changes(bus, sub, b);
-    int due = judge_due(sub, b, seq, any_changed, meta);
-    if (!due) { sdbus_core_unpin(b); return SDBUS_OK; }   /* 游标不动 */
-
-    /* 逐关注域回调：交付该版本内本域的只读视图 sdbus_view_t（版本
-     * 一致；未更新的域照常交付，updated_this_seq 与 changed 分别表示
-     * 本版本内更新与上次交付以来的更新）。
-     * 回调内只应做纯内存操作（现场编码/复制）；回调返回后立即
-     * 解 pin——借用不可越出本函数（spec 05 §3） */
-    for (size_t i = 0; i < bus->n_domains; i++) {
-        if (!sub->interest[i]) continue;
-        sdbus_domain_t dom = &bus->domains[i];
-        uint64_t dseq = sdbuf_dseq_get(b, bus->data_size, i);
-
-        sdbus_view_t vw;
-        vw.dom        = dom;
-        vw.version.seq       = seq;
-        vw.version.commit_ts = b->commit_ts;
-        vw.value_buf  = b->data + dom->region.value_off;
-        vw.ts         = (const uint32_t*)(b->data + dom->region.ts_off);
-        vw.quality    = b->data + dom->region.quality_off;
-        vw.n_points   = dom->n_points;
-        vw.updated_this_seq =
-            (uint8_t)(vw.version.seq != 0 && dseq == vw.version.seq);
-        vw.changed = (uint8_t)(dseq > sub->last_seq);
-
-        /* worst_quality = 本切片最差点质量。 */
-        uint8_t worst = 0xFFu;
-        for (uint32_t j = 0; j < vw.n_points; j++)
-            if (vw.quality[j] < worst) worst = vw.quality[j];
-        vw.worst_quality = worst;
-
-        fn(&vw, udata);
-    }
     sub->last_seq = seq;
     sdbus_core_unpin(b);
     return SDBUS_OK;

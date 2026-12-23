@@ -3,12 +3,6 @@
  * stats/dump → destroy。另演示设定值下发与实测回灌。 */
 #include <sdbus/sdbus_ext.h>
 #include <stdio.h>
-#include <string.h>
-
-static void copy_percent(const sdbus_view_t* view, void* out)
-{
-    memcpy(out, view->value_buf, sizeof(uint16_t));
-}
 
 static int writeback_demo(void)
 {
@@ -49,18 +43,22 @@ static int writeback_demo(void)
     if (sdbus_write_frame(bus, desired, &request, 1) != SDBUS_OK) goto fail;
 
     uint16_t outgoing = 0;
+    sdbus_poll_ent_t device = {
+        .dom = desired,
+        .req = { .value_buf = &outgoing, .value_cap = sizeof outgoing },
+    };
     sdbus_poll_meta_t poll;
     step = "check uncommitted state is invisible";
-    if (sdbus_poll_view(bus, &device_sub, copy_percent, &outgoing, &poll)
+    if (sdbus_poll_copy(bus, &device_sub, &device, 1, &poll)
             != SDBUS_OK || poll.delivered) goto fail;
 
     step = "publish and receive desired state";
     if (sdbus_commit(bus) != SDBUS_OK ||
-        sdbus_poll_view(bus, &device_sub, copy_percent, &outgoing, &poll)
+        sdbus_poll_copy(bus, &device_sub, &device, 1, &poll)
             != SDBUS_OK || !poll.delivered || outgoing != request.val.u16)
         goto fail;
 
-    /* Simulated device I/O runs after the callback has released its view. */
+    /* Simulated device I/O runs after the copy has released the snapshot. */
     printf("device adapter: send desired=%u%% (seq=%llu)\n", (unsigned)outgoing,
            (unsigned long long)poll.version.seq);
 
@@ -74,7 +72,7 @@ static int writeback_demo(void)
         sdbus_commit(bus) != SDBUS_OK) goto fail;
 
     step = "check feedback does not trigger another send";
-    if (sdbus_poll_view(bus, &device_sub, copy_percent, &outgoing, &poll)
+    if (sdbus_poll_copy(bus, &device_sub, &device, 1, &poll)
             != SDBUS_OK || poll.delivered) goto fail;
 
     step = "copy desired and measured state from one version";

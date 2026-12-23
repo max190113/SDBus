@@ -3,7 +3,7 @@
 #
 # 两个最小 demo（同为"写入 cellpack 三点并读回"），不同构建形态：
 #   dyn   ：register_domain/register_points + freeze（运行期现算布局）
-#   static：freeze_static + 生成访问器（gen_binding 预计算表）
+#   static：freeze_static + gen_binding 预计算布局表
 # 均以 -Os -ffunction-sections -fdata-sections -Wl,--gc-sections 裁剪，
 # 对比 text 段与关键布局/注册符号的存活情况。
 # 预期：static 版 compute_layout/register_* 主体被链接器 GC，text 更小。

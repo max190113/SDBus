@@ -20,8 +20,8 @@
      `sdbus_dump`（布局与池状态全景）、`sdbus_validate`（一致性校验）。
 5. **writeback 闭环（`writeback_demo`）**
    - 两个域：`desired`（下发）与 `measured`（回灌），同一条串行写路径；
-   - 设备适配器用 `sdbus_sub_init`（只订阅 `desired` 域）+ `sdbus_poll_view`
-     收变更，回调返回后才做"设备 I/O"；
+   - 设备适配器用 `sdbus_sub_init`（只订阅 `desired` 域）+ `sdbus_poll_copy`
+     收变更，复制返回后才做"设备 I/O"；
    - 未 commit 时对订阅者不可见；`measured` 的回灌不会再次触发下发
      （防回环）；UI 侧用全兴趣订阅 + `sdbus_poll_copy` 从同一个版本
      一次拷出双域值（desired/measured 同屏显示）。
@@ -50,4 +50,4 @@ example: OK
 包含 `<sdbus/sdbus_ext.h>`（核心 API + 订阅/观测扩展）：`create /
 register_domain / register_points / freeze / write_frame / commit /
 read_batch / read / sub_init /
-poll_view / poll_copy / get_stats / dump / validate / destroy`。
+poll_copy / get_stats / dump / validate / destroy`。

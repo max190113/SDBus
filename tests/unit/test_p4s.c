@@ -29,9 +29,10 @@ int main(void)
 
     /* 静态路径全功能 */
     CHECK(sdbus_freeze_static(b, &sdbus_schema_demo) == SDBUS_OK, "freeze_static");
-    sdbus_domain_t cell = sdbus_domain_at(b, DEMO_DOM_CELLPACK);
-    sdbus_domain_t pwr  = sdbus_domain_at(b, DEMO_DOM_POWER);
+    sdbus_domain_t cell = sdbus_domain_at(b, DEMO_CELLPACK_DOMAIN_ID);
+    sdbus_domain_t pwr  = sdbus_domain_at(b, DEMO_POWER_DOMAIN_ID);
     CHECK(cell && pwr, "domain_at");
+    CHECK(!demo_check_cellpack(b) && !demo_check_power(b), "static schema matches");
 
     sdbus_wr_ent_t e[3] = {
         { .index = 0, .type = SDBUS_T_U16, .val.u16 = 3210, .ts = 1, .quality = 3 },
@@ -41,15 +42,15 @@ int main(void)
     CHECK(sdbus_write_frame(b, cell, e, 3) == SDBUS_OK, "write");
     CHECK(sdbus_commit(b) == SDBUS_OK, "commit");
 
-    uint8_t vb[64]; uint32_t ts[8]; uint8_t q[8];
-    sdbus_read_req_t rq = { .value_buf = vb, .value_cap = sizeof vb,
-                            .ts_buf = ts, .ts_cap = 8,
-                            .quality_buf = q, .quality_cap = 8 };
+    demo_cellpack_msg_t msg DEMO_MSG_ALIGN = { 0 };
+    sdbus_read_req_t rq = { 0 };
+    CHECK(demo_read_req_cellpack(&msg, &rq) == SDBUS_OK, "bind message");
     sdbus_read_meta_t m;
     CHECK(sdbus_read(b, cell, &rq, &m) == SDBUS_OK, "read");
-    CHECK(sdbusd_cellpack_cell_volt(vb) == 3210, "accessor volt");
-    CHECK(sdbusd_cellpack_cell_temp(vb) == -40,  "accessor temp neg");
-    CHECK(sdbusd_cellpack_soc(vb) == 77,         "accessor soc");
+    CHECK(msg.p_cell_volt == 3210 && msg.p_cell_temp == -40 && msg.p_soc == 77,
+          "static schema values");
+    CHECK(msg.ts[DEMO_CELLPACK_SOC_IDX] == 1 && demo_worst_quality_cellpack(&msg) == 3,
+          "static schema sidecars");
 
     CHECK(sdbus_validate(b) == SDBUS_OK, "validate");
     sdbus_stats_t st;

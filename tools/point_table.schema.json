@@ -1,0 +1,38 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "SDBus point table",
+  "type": "object",
+  "required": ["domains"],
+  "properties": {
+    "schema": { "type": "string" },
+    "version": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+    "domains": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/definitions/domain" }
+    }
+  },
+  "definitions": {
+    "name": { "type": "string", "minLength": 1 },
+    "domain": {
+      "type": "object",
+      "required": ["name", "points"],
+      "properties": {
+        "name": { "$ref": "#/definitions/name" },
+        "points": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/definitions/point" }
+        }
+      }
+    },
+    "point": {
+      "type": "object",
+      "required": ["name", "type"],
+      "properties": {
+        "name": { "$ref": "#/definitions/name" },
+        "type": { "enum": ["BOOL", "U16", "I16", "U32", "I32", "F32", "F64", "BLOB8"] }
+      }
+    }
+  }
+}

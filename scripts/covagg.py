@@ -2,8 +2,8 @@
 """聚合 build-cov 全部 target 的 gcda → src/ 每文件行覆盖 + 未覆盖行号"""
 import os, re, subprocess, glob
 
-root = '/home/mxg/code/SDBus/build-cov'
-base = '/home/mxg/code/SDBus/'
+base = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + os.sep
+root = os.path.join(base, 'build-cov')
 
 def keyify(path):
     # 源码内相对路径，聚合键

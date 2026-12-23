@@ -92,6 +92,7 @@ include(CTest)
 if (NOT BUILD_TESTING)
     return()
 endif()
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
 if (CMAKE_SYSTEM_NAME STREQUAL "Generic")
     add_library(sdbus_bsp STATIC ports/mps2-an385/startup.c)
     set(SDBUS_TEST_SAN "")
@@ -164,20 +165,27 @@ if (NOT SDBUS_CFG_STATIC_SCHEMA AND NOT CMAKE_SYSTEM_NAME STREQUAL "Generic")
     add_test(NAME create_alloc_fail COMMAND create_alloc_fail)
 endif()
 # P4：静态 schema。生成器跑构建期（点表单一事实源 → const 布局表 +
-# 特化访问器），T19 golden 与动态 freeze 逐字段互钉。生成产物走
+# 域消息体），T19 golden 与动态 freeze 逐字段互钉。生成产物走
 # build/generated/schema，干净可重来。
 set(GEN_SCHEMA_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated/schema)
 add_custom_command(
     OUTPUT  ${GEN_SCHEMA_DIR}/demo_schema.c ${GEN_SCHEMA_DIR}/demo_schema.h
     COMMAND ${CMAKE_COMMAND} -E make_directory ${GEN_SCHEMA_DIR}
-    COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_binding.py
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_binding.py
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/schema_demo.json
             -o ${GEN_SCHEMA_DIR} --name-max ${SDBUS_NAME_MAX}
-    DEPENDS tools/gen_binding.py tests/unit/schema_demo.json
-    COMMENT "gen_binding: schema_demo.json -> demo_schema.c/.h")
+            --unpack-domain cellpack=func
+    DEPENDS tools/gen_binding.py tools/point_table.schema.json
+            tools/templates/schema.c.j2 tools/templates/schema.h.j2
+            tests/unit/schema_demo.json
+    COMMENT "gen_binding: schema_demo.json -> demo_schema.c/.h"
+    VERBATIM)
+add_custom_target(sdbus_test_schema
+    DEPENDS ${GEN_SCHEMA_DIR}/demo_schema.c ${GEN_SCHEMA_DIR}/demo_schema.h)
 if (NOT SDBUS_CFG_STATIC_SCHEMA AND NOT CMAKE_SYSTEM_NAME STREQUAL "Generic")
     sdbus_add_test(p4 "tests/unit/test_p4.c;${GEN_SCHEMA_DIR}/demo_schema.c"
                   0 "${SDBUS_TEST_SAN}")
+    add_dependencies(p4 sdbus_test_schema)
     target_include_directories(p4 PRIVATE ${GEN_SCHEMA_DIR})
 endif()
 
@@ -186,6 +194,7 @@ endif()
 # 体积/gc-sections 对比见 scripts/size_check.sh（非 ctest，构建形态不同）。
 sdbus_add_test(p4s "tests/unit/test_p4s.c;${GEN_SCHEMA_DIR}/demo_schema.c"
               1 "${SDBUS_TEST_SAN}")
+add_dependencies(p4s sdbus_test_schema)
 target_include_directories(p4s PRIVATE ${GEN_SCHEMA_DIR})
 
 if (CMAKE_SYSTEM_NAME STREQUAL "Generic")
@@ -218,5 +227,6 @@ if (NOT CMAKE_CROSSCOMPILING)
             -DCC=${CMAKE_C_COMPILER}
             -DSRC=${CMAKE_CURRENT_SOURCE_DIR}
             -DBIN=${CMAKE_CURRENT_BINARY_DIR}
+            -DPYTHON=${Python3_EXECUTABLE}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/test_config.cmake)
 endif()

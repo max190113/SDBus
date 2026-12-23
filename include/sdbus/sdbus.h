@@ -248,11 +248,11 @@ uint32_t       sdbus_domain_count(sdbus_t* bus);
  */
 sdbus_domain_t sdbus_domain_at(sdbus_t* bus, uint32_t i);
 
-/** 点内省信息（F5；gen_binding 特化访问器的运行期对照物）。 */
+/** 点内省信息（F5；生成 schema 的运行期对照物）。 */
 typedef struct {
     const char*  name;        /**< 点名（未注册点名时为 NULL） */
     sdbus_type_t type;        /**< 值类型 */
-    size_t       value_off;   /**< 域值区内偏移（字节） */
+    size_t       value_off;   /**< 诊断：域值区内偏移（字节），非逐点读写入口 */
 } sdbus_point_info_t;
 
 /**
@@ -282,8 +282,7 @@ typedef union {
 /** 单个写条目（sdbus_write_frame 的批次元素）。 */
 typedef struct {
     uint32_t      index;    /**< 域内点序号（0 起） */
-    sdbus_type_t  type;     /**< 运行期校验 == 声明类型（T15）；
-                               编译期检查由 gen_binding 特化访问器提供 */
+    sdbus_type_t  type;     /**< 运行期校验 == 声明类型（T15） */
     sdbus_value_u val;      /**< 新值 */
     uint32_t      ts;       /**< 采集时刻，ts_unit 粒度；语义调用方定 */
     uint8_t       quality;  /**< 逐点质量（0 最差；业务阈值调用方定） */

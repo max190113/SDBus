@@ -1,0 +1,113 @@
+/* 自动生成（tools/gen_binding.py）— 勿手改。
+ * C++-clean：extern "C" 守卫、无 VLA（spec 04 §6a）。 */
+#ifndef {{ guard }}
+#define {{ guard }}
+
+#include <sdbus/sdbus.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* const 布局表：sdbus_freeze_static(bus, &{{ layout }}) */
+extern const sdbus_layout_t {{ layout }};
+sdbus_status_t {{ init }}(sdbus_t* bus);
+
+#define {{ prefix }}_SCHEMA_ID "{{ schema_id }}"
+#define {{ prefix }}_SCHEMA_VERSION {{ version }}u
+#define {{ prefix }}_MSG_ALIGN __attribute__((aligned(4)))
+
+#if defined(__cplusplus) && __cplusplus >= 201103L
+#define {{ prefix }}_ASSERT(expr, tag) static_assert((expr), #tag)
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define {{ prefix }}_ASSERT(expr, tag) _Static_assert((expr), #tag)
+#else
+#define {{ prefix }}_ASSERT(expr, tag) typedef char tag##_layout_check[(expr) ? 1 : -1]
+#endif
+
+/* Packed point member addresses can be unaligned: copy to aligned locals
+ * before passing addresses to DMA/SIMD or other alignment-sensitive APIs.
+ * Use {{ prefix }}_MSG_ALIGN on each instance used as a read destination.
+ * Packed array elements are not necessarily aligned. All fields are native-endian. */
+{% for dom in domains %}
+#define {{ dom.id_macro }} {{ loop.index0 }}u
+{% endfor %}
+
+{% for dom in domains %}
+{% set n = dom.points | length %}
+#define {{ dom.value_bytes }} {{ dom.layout.value_size }}u
+{% for point in dom.points %}
+#define {{ point.index_macro }} {{ loop.index0 }}u
+{% endfor %}
+typedef struct __attribute__((packed)) {
+{% for point in dom.points %}
+    {{ point.c_type }} {{ point.field }}{{ "[8]" if point.type_enum == "SDBUS_T_BLOB8" else "" }};
+{% endfor %}
+{% if dom.padding %}
+    uint8_t reserved[{{ dom.padding }}];
+{% endif %}
+    uint32_t ts[{{ n }}];
+    uint8_t quality[{{ n }}];
+} {{ dom.message }};
+{% for field, offset, tag in dom.offsets %}
+{{ prefix }}_ASSERT(offsetof({{ dom.message }}, {{ field }}) == {{ offset }}u, {{ tag }});
+{% endfor %}
+{{ prefix }}_ASSERT(sizeof({{ dom.message }}) == {{ dom.message_bytes }}u, {{ dom.size_tag }});
+
+static inline sdbus_status_t {{ dom.read_req }}({{ dom.message }}* msg, sdbus_read_req_t* out)
+{
+    if (!msg || !out || (uintptr_t)msg % 4u) return SDBUS_E_INVAL;
+    uint8_t* bytes = (uint8_t*)msg;
+    out->value_buf = bytes; out->value_cap = {{ dom.value_bytes }};
+    out->ts_buf = (uint32_t*)(bytes + {{ dom.ts_offset }}u); out->ts_cap = {{ n }}u;
+    out->quality_buf = bytes + {{ dom.quality_offset }}u; out->quality_cap = {{ n }}u;
+    return SDBUS_OK;
+}
+
+static inline uint8_t {{ dom.worst_quality }}(const {{ dom.message }}* msg)
+{
+    uint8_t worst = msg->quality[0];
+    for (size_t i = 1; i < {{ n }}u; ++i)
+        if (msg->quality[i] < worst) worst = msg->quality[i];
+    return worst;
+}
+{% if dom.codec %}
+
+#define {{ dom.codec.bytes_macro }} {{ dom.codec.bytes }}u
+/* Buffer must hold BLOB_BYTES and must not overlap msg. */
+static inline void {{ dom.codec.pack }}(void* blob, const {{ dom.message }}* msg)
+{
+    const uint8_t* region = (const uint8_t*)msg;
+    uint8_t* flat = (uint8_t*)blob;
+{% for msg_offset, blob_offset, size in dom.codec.spans %}
+    memcpy(flat + {{ blob_offset }}u, region + {{ msg_offset }}u, {{ size }}u);
+{% endfor %}
+}
+static inline void {{ dom.codec.unpack }}({{ dom.message }}* msg, const void* blob)
+{
+    uint8_t* region = (uint8_t*)msg;
+    const uint8_t* flat = (const uint8_t*)blob;
+{% for msg_offset, blob_offset, size in dom.codec.spans %}
+    memcpy(region + {{ msg_offset }}u, flat + {{ blob_offset }}u, {{ size }}u);
+{% endfor %}
+{% if dom.padding %}
+    memset(region + {{ dom.layout.value_size }}u, 0, {{ dom.padding }}u);
+{% endif %}
+}
+{% endif %}
+
+/* Run on a frozen bus; checks this domain only (not the complete schema).
+ * NULL matches; otherwise returns the expected domain or domain.point. */
+const char* {{ dom.check }}(sdbus_t* bus);
+
+{% endfor %}
+#undef {{ prefix }}_ASSERT
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* {{ guard }} */
