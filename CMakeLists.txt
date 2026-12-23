@@ -177,7 +177,7 @@ add_custom_command(
             --unpack-domain cellpack=func
     DEPENDS tools/gen_binding.py tools/point_table.schema.json
             tools/templates/schema.c.j2 tools/templates/schema.h.j2
-            tests/unit/schema_demo.json
+            .clang-format tests/unit/schema_demo.json
     COMMENT "gen_binding: schema_demo.json -> demo_schema.c/.h"
     VERBATIM)
 add_custom_target(sdbus_test_schema

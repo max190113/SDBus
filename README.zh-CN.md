@@ -35,7 +35,8 @@ sdbus_freeze(bus);                       /* → RUN，任意线程读 */
 ## 构建
 
 测试构建和独立运行生成器需要宿主 Python 3 及
-[Jinja2、jsonschema](tools/requirements.txt)，可安装在虚拟环境中。
+[Jinja2、jsonschema、clang-format](tools/requirements.txt)，可安装在虚拟环境中。
+生成器按仓库的 `.clang-format` 格式化 `.c/.h` 后再写出。
 仅在输入 `.yaml` 点表时额外需要 PyYAML。
 
 ```bash

@@ -1,11 +1,9 @@
 /* SDBus Core — 数据面：池初始化 / write_frame / commit（spec 02 §5.1）
  * P2 = 并发协议：refcnt/epoch/front 原子（pin 协议见 reader.c）。
  *
- * 对 spec §5.1 的一处实现期修正（E_BUSY 零副作用）：
+ * 池尽时不得发布（spec §5.1）：
  *   候选 back 的池扫描提前到发布之前 —— commit 要么完整成功
- *   （发布 + 新 back 就位），要么零副作用返回 E_BUSY；
- *   原顺序（先发布后扫描）在池尽时会产生"数据已发布却报错"的
- *   语义裂缝。已回写 spec §5.1。
+ *   （发布 + 新 back 就位），要么保留 staging，不发布。
  *
  * 发布点（单写者）：spec 伪码为 exchange，单写者下退化 store 即等价。 */
 #include "sdbus_internal.h"
@@ -261,11 +259,36 @@ sdbus_status_t sdbus_commit(sdbus_t* bus)
     if (!bus || bus->magic != SDBUS_BUS_MAGIC) return SDBUS_E_INVAL;
     if (sdbus_a_load_acq32(&bus->state) != SDBUS_S_RUN) return SDBUS_E_NOTRUN;
 
-    /* 1. 补拷缺口域：隔拍未写的域从 front 兜底（T12）。
-     * back 取原子读（写者串行值稳定；原子化是为 get_stats 的
-     * 任意线程观测 —— §7.1） */
     sdbuf_t* f    = (sdbuf_t*)sdbus_a_load_rlx_ptr(&bus->front);
     sdbuf_t* back = (sdbuf_t*)sdbus_a_load_rlx_ptr(&bus->back);
+    /* 1. 排除当前 front/back，只回收已经撤下的版本。撤下的 SC 发布
+     * 先于此处 SC 扫描，与读者的 SC 加计数及复核组成 §5.4 的顺序。
+     * 扫描的 acquire 语义也同步最后一个读者的 release unpin。 */
+    sdbuf_t* cand = NULL;
+    uint32_t attempt = 0;
+    for (;;) {
+        for (uint32_t i = 0; i < bus->pool_n_cfg; i++) {
+            sdbuf_t* p = bus->pool[i];
+            if (p != back && p != f &&
+                sdbus_a_load_sc32(&p->refcnt) == 0)
+                { cand = p; break; }
+        }
+        if (cand) break;
+
+        sdbus_a_fetch_add_rlx32(&bus->n_busy, 1);
+        if (!bus->busy_handler) return SDBUS_E_BUSY;
+        switch (bus->busy_handler(attempt, bus->busy_handler_udata)) {
+        case SDBUS_BUSY_STOP:
+            return SDBUS_E_BUSY;
+        case SDBUS_BUSY_RETRY:
+            if (attempt != UINT32_MAX) attempt++;
+            break;
+        default:
+            return SDBUS_E_INVAL;
+        }
+    }
+
+    /* 2. 补拷缺口域：隔拍未写的域从 front 兜底（T12）。 */
     uint64_t valid_thru = sdbus_a_load_rlx64(&back->valid_thru);
     for (size_t i = 0; i < bus->n_domains; i++) {
         if (bus->last_dirty[i] > valid_thru && !bus->dirty[i])
@@ -274,20 +297,7 @@ sdbus_status_t sdbus_commit(sdbus_t* bus)
                    REGION_BYTES(&bus->domains[i]));
     }
 
-    /* 排除当前 front/back，只回收已经撤下的版本。撤下的 SC 发布
-     * 先于此处 SC 扫描，与读者的 SC 加计数及复核组成 §5.4 的顺序。
-     * 扫描的 acquire 语义也同步最后一个读者的 release unpin。 */
-    sdbuf_t* cand = NULL;
-    for (uint32_t i = 0; i < bus->pool_n_cfg; i++) {
-        sdbuf_t* p = bus->pool[i];
-        if (p != back && p != f &&
-            sdbus_a_load_sc32(&p->refcnt) == 0)
-            { cand = p; break; }
-    }
-    if (!cand) { sdbus_a_fetch_add_rlx32(&bus->n_busy, 1);   /* 任意线程观测 */
-                 return SDBUS_E_BUSY; }
-
-    /* 2. 定稿头 + 版本化域新鲜度（旧快照识别旧域）：dseq 全量重写，
+    /* 3. 定稿头 + 版本化域新鲜度（旧快照识别旧域）：dseq 全量重写，
      * last_update_ts 先从上一版携带（未写域保持旧时间戳）、本拍
      * 脏域改成本次提交时刻。经 memcpy 助手读写（严格别名，见
      * sdbus_internal.h） */
@@ -306,7 +316,7 @@ sdbus_status_t sdbus_commit(sdbus_t* bus)
         }
     }
 
-    /* 3/4. 发布（epoch 先于 front，顺序不可换——§5.4 双重校验前提） */
+    /* 4/5. 发布（epoch 先于 front，顺序不可换——§5.4 双重校验前提） */
     sdbus_a_store_rel32(&pub->epoch, sdbus_a_load_rlx32(&pub->epoch) + 1);
     sdbus_a_store_sc_ptr(&bus->front, pub);    /* pin/reclaim SC 顺序边 */
     sdbus_a_store_rlx_ptr(&bus->back, cand);

@@ -164,6 +164,8 @@ struct sdbus_s {
     uint8_t            static_layout;  /* 静态 schema 的域表不由实例释放 */
     sdbus_commit_hook_fn commit_hook;   /* BUILD 设置，freeze 后只读 */
     void*              commit_hook_udata;
+    sdbus_busy_handler_fn busy_handler; /* BUILD 设置，freeze 后只读 */
+    void*              busy_handler_udata;
 
     size_t             n_domains;
     sdbus_domain_t     domains;         /* [n_domains] */
@@ -183,7 +185,7 @@ struct sdbus_s {
      *     契约）：n_retries 读者累计、n_commits/n_busy 写者累计 */
     sdbus_a_u64        n_commits;   /* 成功 commit 累计 */
     sdbus_a_u32        n_retries;   /* pin 双校验重试累计 */
-    sdbus_a_u32        n_busy;      /* commit E_BUSY 累计 */
+    sdbus_a_u32        n_busy;      /* 提交池尽累计 */
 
     /* —— 每域提交簿记（与 n_domains 同索引）—— */
     uint64_t           last_dirty[SDBUS_MAX_DOMAINS]; /* 最后写入的提交序号 */

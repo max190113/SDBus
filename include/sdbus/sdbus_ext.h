@@ -105,7 +105,7 @@ typedef struct {
     uint32_t free;        /**< 空闲候选数（refcnt==0 且非 front/back） */
     uint64_t front_seq;   /**< 当前发布版本 seq */
     uint64_t commits;     /**< 成功 commit 累计 */
-    uint32_t busy;        /**< commit E_BUSY 累计 */
+    uint32_t busy;        /**< 提交尝试池尽累计（含同一次 commit 的重试） */
     uint32_t retries;     /**< pin 双校验重试累计 */
     uint64_t pinned_gap;  /**< front_seq − 最老被 pin 版本 seq；单调
                               增长 ⇒ 可能存在慢的在飞读取或回调 */

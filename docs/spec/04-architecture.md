@@ -112,14 +112,20 @@ sequenceDiagram
     Note over D: last_dirty[dom] = seq+1；dirty[dom] = 1
 
     H->>D: commit()
-    D->>BK: 补拷缺口域（last_dirty>valid_thru 且 未写本拍）
-    D->>D: seq=++seq_gen；valid_thru=seq；commit_ts=now
-    D->>BK: epoch+1（release）
-    D->>FT: exchange(front=old_back→back)（release）
-    D->>D: 池扫描选新 back（refcnt==0 且 ≠front）
+    D->>D: 池扫描寻找新 back（refcnt==0 且 ≠front/back）
+    loop 池尽且 busy handler 返回 RETRY
+        D-->>H: 同步调用 handler(attempt)
+        Note over H: handler 可等待/退避，再要求同一次 commit 重试
+        H->>D: 返回 RETRY
+        D->>D: 重新扫描池
+    end
     alt 池尽
-        D-->>H: E_BUSY（fail-fast，宿主定重试）
+        D-->>H: E_BUSY（未注册 handler 或 handler 返回 STOP）
     else 成功
+        D->>BK: 补拷缺口域并写入新版本元数据
+        D->>BK: epoch+1（release）
+        D->>FT: 原子切换 front 到原 back
+        D->>D: 候选槽就位为新 back
         D-->>H: OK
     end
 ```
@@ -195,7 +201,7 @@ stateDiagram-v2
 |---|---|---|---|---|
 | BUILD | register_domain / points | 配额未满、名字合法 | BUILD | 追加描述；违者 EINVAL / ENAMETOOLONG |
 | BUILD | freeze | — | RUN | 布局计算、构建名字表、池清零、发布 seq=0 初始版 |
-| RUN | write_frame / commit | 宿主串行契约 | RUN | §3.1 时序；池尽 E_BUSY |
+| RUN | write_frame / commit | 宿主串行契约 | RUN | §3.1 时序；池尽默认 E_BUSY，可选 handler 重试 |
 | RUN | read / read_batch 等 | — | RUN | pin 协议；BUILD 早期调用者此处不可能 |
 | BUILD | read / read_batch | — | BUILD | 返回 ENOTRUN（§7a 一致错误路径） |
 | RUN | deactivate | — | DEAD | 禁止新运行操作；布局、名字表和池保留 |
@@ -224,7 +230,8 @@ stateDiagram-v2
 与图形学 swap-chain 的同构对照：FREE=可回收、BACK=离屏渲染中、
 FRONT=已上屏、GHOST=in-flight fence 未过。池尺寸公式
 池至少 3 块；多个在飞读者可能同时 pin 不同旧版本，需按并发量和
-调用时长配置池，池尽时 commit 返回 E_BUSY。
+调用时长配置池，池尽时 commit 默认返回 E_BUSY。若注册 busy handler，
+可在同一次 commit 调用中等待并重试；读侧只释放槽位，不驱动发布。
 
 ### 4.3 两个状态机的正交关系
 

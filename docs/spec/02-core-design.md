@@ -173,20 +173,18 @@ write_frame(dom, ents, n):                        # 写当前 back
   dirty[dom->id] = 1
 
 commit():
-  1. 补拷缺口：扫描全部域，凡 last_dirty[id] > back->valid_thru
-     且 dirty[id]==0 的域 → 从 front 补拷进 back（防隔拍更新回退）
-  2. 选候选 back：扫描 pool，取 refcnt==0（seq_cst 读）且
+  1. 选候选 back：扫描 pool，取 refcnt==0（seq_cst 读）且
      ≠ 当前 back 且 ≠ 当前 front 者
-     无 → SDBUS_E_BUSY（fail-fast，宿主决定重试策略）
+     无 → 默认返回 SDBUS_E_BUSY；已配置处理器则由它决定是否重扫
      两条排除与 seq_cst 均不可省，论证见 §5.4。
-     【实现顺序偏离备注】：候选确定先于发布。若按"先发布后扫描"，
-     可能出现数据已发布却向调用方返回 E_BUSY 的语义裂缝；
-     先扫描保证 commit 要么整体成功、要么零副作用返回 E_BUSY。
+     候选确定先于补拷和发布；无槽时 staging、版本和 dirty 不变。
+  2. 补拷缺口：扫描全部域，凡 last_dirty[id] > back->valid_thru
+     且 dirty[id]==0 的域 → 从 front 补拷进 back（防隔拍更新回退）
   3. back->seq = ++seq_gen; valid_thru = seq; commit_ts = now
   4. atomic_store(&back->epoch, epoch+1, release)   # 见 5.4 论证
   5. atomic_store(&front, back, seq_cst)
-     back = 候选（步骤 2 已确定）
-  6. 清本拍 dirty[] 标志
+     back = 候选（步骤 1 已确定）
+  6. 清本拍 dirty[]；通知成功提交
 
 freeze 初始化约定（正确性必需）：freeze 时全部池 buffer 整体清零，
 各 buffer valid_thru=0，实例 last_dirty[] 全 0 —— 三者一致则 lazy 判定
@@ -196,6 +194,13 @@ freeze 初始化约定（正确性必需）：freeze 时全部池 buffer 整体�
 - lazy 语义：**连续更新的域**在 write 时顺手还原底版（摊入写路径）；
   **隔拍更新的域**由 commit 补拷兜底 → 发布版对全部域均为最新已提交值。
 - 补扫 O(n_domains)（几百域 ≈ µs），实际拷贝量只发生在稀疏更新场景。
+- **可选同步等待**：用 `sdbus_set_busy_handler` 在 BUILD 态配置。每次扫描
+  池尽时，在提交线程调用处理器。返回 `SDBUS_BUSY_STOP` 则 `commit` 返回
+  `SDBUS_E_BUSY`；返回 `SDBUS_BUSY_RETRY` 则由同一次 `commit` 重扫池，
+  找到空槽才发布。不配置时只扫描一次。
+- 处理器可休眠或退避，让读者有机会释放槽位；等待策略与截止时间由应用
+  决定。库不主动休眠、不启动后台任务，处理器也不得重入同一 bus 的写入、
+  提交或生命周期 API。`attempt` 在每次 `commit` 内从 0 开始。
 - 池大小：`pool_n = 2(前台+后台) + 1(回收槽) + H(并发持有旧版本的读者)`，
   **  H 可配置**（freeze），默认 pool_n=4（H=1）。**下界 = 3**：候选 back
   必须同时排除 front 与 back，池不足 3 则永远没有可提交候选，`pool_n<3`
@@ -347,12 +352,15 @@ read(bus,dom,req,meta):    b=pin → 值区/ts[]/quality[] 拷入调用方缓冲
 
 ```c
 typedef void (*sdbus_commit_hook_fn)(uint64_t seq, void* udata);
+typedef enum { SDBUS_BUSY_STOP = 0, SDBUS_BUSY_RETRY } sdbus_busy_action_t;
+typedef sdbus_busy_action_t (*sdbus_busy_handler_fn)(uint32_t attempt, void*);
 
 /* 生命周期与状态机 */
 sdbus_t*       sdbus_create(const sdbus_config_t* cfg);   /* pool_n/名字上限等 */
 void           sdbus_destroy(sdbus_t*);
 /* BUILD 期设置；成功发布后在提交线程同步通知，通知可合并，不是事件队列。 */
 sdbus_status_t sdbus_set_commit_hook(sdbus_t*, sdbus_commit_hook_fn, void*);
+sdbus_status_t sdbus_set_busy_handler(sdbus_t*, sdbus_busy_handler_fn, void*);
 sdbus_status_t sdbus_freeze(sdbus_t*);          /* BUILD→RUN */
 sdbus_status_t sdbus_deactivate(sdbus_t*);      /* RUN→DEAD；不释放资源 */
 
@@ -422,7 +430,7 @@ typedef struct {
     uint64_t front_seq;   /* 最新已发布版本号 */
     uint64_t commits;     /* 累计 commit 成功数（宿主私有） */
     uint32_t retries;     /* pin 双重校验不一致重试累计（原子） */
-    uint32_t busy;        /* 池尽 E_BUSY 次数（宿主私有） */
+    uint32_t busy;        /* 提交尝试池尽次数（含同一次 commit 的重试） */
     uint64_t pinned_gap;  /* front_seq − 最老被 pin 序；长期增长可提示读者停滞 */
 } sdbus_stats_t;
 void           sdbus_get_stats(sdbus_t*, sdbus_stats_t*);
@@ -505,7 +513,7 @@ freeze 时 key 全集已知 → 构建定长开地址表（构建期保证零冲
 3. 拷贝 = **lazy 域级拷贝 + commit 补拷缺口域**（拒绝 v0 全量拷贝），
    `last_dirty` 同时作为按域新鲜度元数据随 meta 暴露（储能硬需求）。
 4. 池 = **pool_n = 3 + H 可配置**（H=并发持有旧版本的读者数），默认 4；
-   耗尽 fail-fast 返回 E_BUSY。
+   耗尽默认 fail-fast 返回 E_BUSY；可选由 busy handler 等待并重试。
 - 并发正确性 = pin 双重校验（front + epoch），见 §5.4；
   多版本机制业界对照见 §5.6。
 5. 点名 = **register 期打包进域对象**（char blob + 指针表，

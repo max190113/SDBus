@@ -42,8 +42,9 @@ back to a separate domain. Run it with `ctest --test-dir build -R '^example$' -V
 ## Build & test
 
 Tests and standalone schema generation need host Python 3 with
-[Jinja2 and jsonschema](tools/requirements.txt). Install them in your Python
-environment (a virtual environment works). PyYAML is optional for `.yaml` input.
+[Jinja2, jsonschema, and clang-format](tools/requirements.txt). The generator
+formats both C outputs using the repository's `.clang-format` before writing them.
+Install the tools in your Python environment; PyYAML is optional for `.yaml` input.
 
 ```bash
 python3 -m pip install -r tools/requirements.txt

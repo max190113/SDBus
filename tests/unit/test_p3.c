@@ -20,12 +20,17 @@ static const sdbus_point_desc_t k_pwr[] = {
     { "pack_p", SDBUS_T_F32 }, { "pack_i", SDBUS_T_F32 },
 };
 
-static sdbus_t* build_std_with_hook(uint32_t pool_n,
-                                    sdbus_commit_hook_fn hook, void* udata)
+static sdbus_t* build_std_with_hooks(uint32_t pool_n,
+                                     sdbus_commit_hook_fn commit_hook, void* commit_data,
+                                     sdbus_busy_handler_fn handler, void* busy_data)
 {
     sdbus_t* b = sdbus_create(&(sdbus_config_t){ .pool_n = pool_n });
     if (!b) return NULL;
-    if (sdbus_set_commit_hook(b, hook, udata) != SDBUS_OK) return NULL;
+    if (sdbus_set_commit_hook(b, commit_hook, commit_data) != SDBUS_OK ||
+        sdbus_set_busy_handler(b, handler, busy_data) != SDBUS_OK) {
+        sdbus_destroy(b);
+        return NULL;
+    }
     sdbus_domain_t d0 = sdbus_register_domain(b,
         &(sdbus_domain_desc_t){ .name = "cellpack" });
     sdbus_domain_t d1 = sdbus_register_domain(b,
@@ -39,7 +44,7 @@ static sdbus_t* build_std_with_hook(uint32_t pool_n,
 
 static sdbus_t* build_std(uint32_t pool_n)
 {
-    return build_std_with_hook(pool_n, NULL, NULL);
+    return build_std_with_hooks(pool_n, NULL, NULL, NULL, NULL);
 }
 
 static void count_commit_hook(uint64_t seq, void* udata)
@@ -130,7 +135,7 @@ static void t_stats(void)
 
     /* busy：pool=3 + 持快照到唯一空隙耗尽 → E_BUSY 计数 */
     uint64_t hook_seq = 0;
-    sdbus_t* b3 = build_std_with_hook(3, count_commit_hook, &hook_seq);
+    sdbus_t* b3 = build_std_with_hooks(3, count_commit_hook, &hook_seq, NULL, NULL);
     sdbus_domain_t c3 = dom_at(b3, "cellpack");
     sdbus_wr_ent_t e3 = ent_u16(0, 5);
     CHECK(sdbus_write_frame(b3, c3, &e3, 1) == SDBUS_OK, "busy w1");
@@ -154,6 +159,120 @@ static void t_stats(void)
     CHECK(hook_seq == 3, "hook resumes after successful commit");
     sdbus_destroy(b3);
     sdbus_destroy(b);
+}
+
+struct busy_log {
+    sdbus_busy_action_t action;
+    unsigned calls;
+    sdbuf_t* pin;
+};
+
+static sdbus_busy_action_t on_busy(uint32_t attempt, void* udata)
+{
+    struct busy_log* log = udata;
+    CHECK(attempt == log->calls++, "handler attempt is local to commit");
+    if (log->action == SDBUS_BUSY_RETRY && log->calls >= 2) {
+        if (!log->pin) return SDBUS_BUSY_STOP;
+        sdbus_core_unpin(log->pin);  /* 模拟等待期间读者释放槽位 */
+        log->pin = NULL;
+    }
+    return log->action;
+}
+
+static void t_busy_handler(void)
+{
+    struct busy_log log = { .action = SDBUS_BUSY_STOP };
+    uint64_t hook_seq = 0;
+    sdbus_t* b = build_std_with_hooks(3, count_commit_hook, &hook_seq, on_busy, &log);
+    CHECK(b != NULL, "busy handler build");
+    if (!b) return;
+    sdbus_domain_t cell = dom_at(b, "cellpack");
+    sdbus_domain_t power = dom_at(b, "power");
+    uint32_t retries = 0;
+
+    sdbuf_t* pin = sdbus_core_pin(b, &retries);   /* 最初版本跨过一次发布 */
+    CHECK(pin != NULL, "busy handler pin");
+    if (!pin) { sdbus_destroy(b); return; }
+    float pwr[2] = { 12.5f, 4.0f };
+    CHECK(sdbus_replace_packed(b, power, pwr, sizeof pwr, 10, 3) == SDBUS_OK,
+          "stage base power");
+    CHECK(sdbus_commit(b) == SDBUS_OK && hook_seq == 1 && log.calls == 0,
+          "publish without contention");
+
+    sdbus_wr_ent_t e = ent_u16(0, 42);
+    CHECK(sdbus_write_frame(b, cell, &e, 1) == SDBUS_OK, "stage cell");
+    CHECK(sdbus_commit(b) == SDBUS_E_BUSY && log.calls == 1, "STOP logs only");
+    CHECK(hook_seq == 1, "STOP does not publish");
+    log.calls = 0;
+    log.action = (sdbus_busy_action_t)-1;
+    CHECK(sdbus_commit(b) == SDBUS_E_INVAL && hook_seq == 1,
+          "invalid busy action does not publish");
+    log.calls = 0;
+    log.action = SDBUS_BUSY_RETRY;
+    CHECK(sdbus_commit(b) == SDBUS_E_BUSY && log.calls == 2 && hook_seq == 1,
+          "handler can stop after a retry");
+    log.calls = 0;
+    log.pin = pin;
+    CHECK(sdbus_commit(b) == SDBUS_OK && log.calls == 2 && hook_seq == 2,
+          "same commit publishes after reader releases");
+    if (log.pin) sdbus_core_unpin(log.pin);
+
+    uint16_t values[3] = { 0 };
+    sdbus_read_req_t req = { .value_buf = values, .value_cap = sizeof values };
+    sdbus_read_meta_t meta;
+    CHECK(sdbus_read(b, cell, &req, &meta) == SDBUS_OK && meta.version.seq == 2 &&
+          values[0] == 42, "retry preserves staged writes");
+    float read_pwr[2] = { 0 };
+    req = (sdbus_read_req_t){ .value_buf = read_pwr, .value_cap = sizeof read_pwr };
+    CHECK(sdbus_read(b, power, &req, &meta) == SDBUS_OK &&
+          read_pwr[0] == pwr[0] && read_pwr[1] == pwr[1] && meta.last_dirty == 1,
+          "retry carries forward unchanged domain");
+    sdbus_stats_t stats;
+    sdbus_get_stats(b, &stats);
+    CHECK(stats.busy == 6 && stats.commits == 2, "stats count failed slot scans");
+    sdbus_destroy(b);
+}
+
+/* 配池规则：R 个在飞读者各占一个不同的旧版本并轮换时，
+ * pool_n=R+3 永不 E_BUSY，pool_n=R+2 可被挤兑（sdbus.h pool_n 注释） */
+static int busy_under_readers(uint32_t pool_n, uint32_t readers)
+{
+    sdbus_t* b = build_std(pool_n);
+    if (!b) return -1;
+    sdbus_domain_t c = dom_at(b, "cellpack");
+    sdbuf_t* pins[8] = { 0 };
+    uint32_t retries = 0, held = 0;
+    int busy = 0;
+    for (uint16_t v = 1; v <= 64; v++) {
+        /* 最老的读者读完离开，新读者 pin 当前版本 */
+        if (held == readers) {
+            sdbus_core_unpin(pins[0]);
+            memmove(pins, pins + 1, sizeof pins[0] * --held);
+        }
+        pins[held++] = sdbus_core_pin(b, &retries);
+        /* 连发两版：第二次提交时 R 个 pin 全部落在非 front/back 旧版本 */
+        for (int k = 0; k < 2 && !busy; k++) {
+            sdbus_wr_ent_t e = ent_u16(0, v);
+            if (sdbus_write_frame(b, c, &e, 1) != SDBUS_OK) busy = -1;
+            else {
+                sdbus_status_t rc = sdbus_commit(b);
+                if (rc == SDBUS_E_BUSY) busy = 1;
+                else if (rc != SDBUS_OK) busy = -1;
+            }
+        }
+        if (busy) break;
+    }
+    for (uint32_t i = 0; i < held; i++) sdbus_core_unpin(pins[i]);
+    sdbus_destroy(b);
+    return busy;
+}
+
+static void t_busy_sizing(void)
+{
+    for (uint32_t r = 1; r <= 5; r++) {
+        CHECK(busy_under_readers(r + 3, r) == 0, "pool_n=readers+3 never busy");
+        CHECK(busy_under_readers(r + 2, r) == 1, "pool_n=readers+2 can be busy");
+    }
 }
 
 /* validate：分层自校验（正常路径 + 白盒踩坏各层） */
@@ -243,6 +362,8 @@ int main(void)
 {
     t18_introspect();
     t_stats();
+    t_busy_handler();
+    t_busy_sizing();
     t_validate();
     t_dump();
 

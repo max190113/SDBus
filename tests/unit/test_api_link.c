@@ -40,6 +40,8 @@ int main(void)
     CHECK(sdbus_freeze(NULL) == SDBUS_E_INVAL, "freeze(NULL)");
     CHECK(sdbus_set_commit_hook(NULL, NULL, NULL) == SDBUS_E_INVAL,
           "set_commit_hook(NULL)");
+    CHECK(sdbus_set_busy_handler(NULL, NULL, NULL) == SDBUS_E_INVAL,
+          "set_busy_handler(NULL)");
     CHECK(sdbus_deactivate(NULL) == SDBUS_E_INVAL, "deactivate(NULL)");
     CHECK(sdbus_register_domain(NULL, NULL) == NULL, "register_domain(NULL)");
     CHECK(sdbus_freeze_static(NULL, NULL) == SDBUS_E_INVAL, "freeze_static(NULL)");
@@ -89,6 +91,8 @@ int main(void)
     CHECK(sdbus_freeze(b) == SDBUS_OK, "freeze");
     CHECK(sdbus_set_commit_hook(b, NULL, NULL) == SDBUS_E_NOTBUILD,
           "commit hook immutable after freeze");
+    CHECK(sdbus_set_busy_handler(b, NULL, NULL) == SDBUS_E_NOTBUILD,
+          "busy handler immutable after freeze");
 
     CHECK(sdbus_lookup_domain(b, "link") == dom, "lookup_domain hit");
     CHECK(sdbus_lookup_domain(b, "nope") == NULL, "lookup_domain miss");

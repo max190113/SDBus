@@ -63,11 +63,13 @@ BUILD → freeze() → RUN → deactivate() → DEAD
 - 快照切换由宿主显式驱动：
 
 ```c
-sdbus_status_t sdbus_commit(sdbus_t*);   /* 后台buffer→原子切前台，一次调用内完成 */
+sdbus_status_t sdbus_commit(sdbus_t*);   /* 原子发布；可选同步重试 */
 ```
 
 - `write_frame` 写入的是当前后台 buffer；`commit` 原子切换前台版本。
   "多帧融合"即宿主在两次 commit 之间多次 write_frame，语义由组合产生。
+- 池尽时默认返回 `SDBUS_E_BUSY`。若在 BUILD 态注册 busy handler，它可让
+  写者等待后重试；仍由同一次 `commit` 在宿主线程完成发布。
 - 谁链接 Core 谁就是宿主：单进程裸用、RTDB、测试框架均成立。
 
 ## 6. 读路径

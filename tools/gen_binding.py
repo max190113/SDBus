@@ -19,10 +19,13 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
+CLANG_FORMAT_STYLE = TOOLS_DIR.parent / ".clang-format"
 
 # ---- 类型系统（与 include/sdbus/sdbus.h sdbus_type_t 一致） ----
 TYPE_SIZE = {"BOOL": 1, "U16": 2, "I16": 2,
@@ -50,6 +53,28 @@ def ident(s):
 def c_string(s):
     return '"' + "".join(chr(b) if 32 <= b < 127 and b not in b'"\\?'
                          else "\\%03o" % b for b in s.encode("utf-8")) + '"'
+
+
+def format_c_outputs(outputs):
+    formatter = shutil.which("clang-format", path=os.path.dirname(sys.executable))
+    if not formatter:
+        formatter = shutil.which("clang-format")
+    if not formatter:
+        fail("缺少 clang-format；请运行 python3 -m pip install -r tools/requirements.txt")
+
+    formatted = {}
+    for filename, contents in outputs.items():
+        try:
+            result = subprocess.run(
+                [formatter, f"--style=file:{CLANG_FORMAT_STYLE}",
+                 f"--assume-filename={filename}", "--Werror"],
+                input=contents, capture_output=True, encoding="utf-8", check=True)
+        except subprocess.CalledProcessError as error:
+            fail(f"clang-format ({filename}): {error.stderr.strip()}")
+        except OSError as error:
+            fail(f"clang-format ({filename}): {error}")
+        formatted[filename] = result.stdout
+    return formatted
 
 
 # ---- 输入 ----
@@ -318,14 +343,14 @@ def main():
         source = env.get_template("schema.c.j2").render(context)
     except TemplateError as error:
         fail(f"C 模板渲染失败: {error}")
+    base = name + "_schema"
+    outputs = format_c_outputs({base + ".c": source, base + ".h": header})
     os.makedirs(a.outdir, exist_ok=True)
-    base = os.path.join(a.outdir, name + "_schema")
-    with open(base + ".c", "w", encoding="utf-8") as f:
-        f.write(source)
-    with open(base + ".h", "w", encoding="utf-8") as f:
-        f.write(header)
+    for filename, contents in outputs.items():
+        with open(os.path.join(a.outdir, filename), "w", encoding="utf-8") as f:
+            f.write(contents)
     print("gen_binding: %s.c/.h（%d 域，data_size=%d）"
-          % (base, len(doms), context["data_size"]))
+          % (os.path.join(a.outdir, base), len(doms), context["data_size"]))
 
 
 if __name__ == "__main__":

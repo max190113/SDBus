@@ -69,12 +69,23 @@ typedef enum { SDBUS_TS_US = 0, SDBUS_TS_MS } sdbus_ts_unit_t;
  */
 typedef void (*sdbus_commit_hook_fn)(uint64_t seq, void* udata);
 
+typedef enum {
+    SDBUS_BUSY_STOP = 0,    /**< 本次返回 SDBUS_E_BUSY */
+    SDBUS_BUSY_RETRY,       /**< 由同一次 commit 重新扫描池 */
+} sdbus_busy_action_t;
+
+/** 池尽时在提交线程同步调用；attempt 为本次 commit 的第几次池尽（从 0 开始，饱和计数）。 */
+typedef sdbus_busy_action_t (*sdbus_busy_handler_fn)(uint32_t attempt, void* udata);
+
 /* ---- 配置 ---- */
 
 /** 构建配置：sdbus_create() 传入，freeze 后不可变。 */
 typedef struct {
-    uint32_t        pool_n;   /**< 快照池 buffer 数；至少 3，按并发在飞读者数配置；
-                                   0 → 编译期 SDBUS_POOL_N */
+    uint32_t        pool_n;   /**< 快照池 buffer 数，至少 3；0 → 编译期 SDBUS_POOL_N。
+                                   每个在飞读调用（read/read_batch/poll_copy 等）
+                                   最多占 1 个槽，front/back 各占 1 个：
+                                   pool_n ≥ 最大并发读调用数 + 3 时 commit
+                                   永不返回 E_BUSY（默认 4 → 1 个并发读者） */
     sdbus_ts_unit_t ts_unit;  /**< ts 旁挂粒度，默认 SDBUS_TS_US */
 } sdbus_config_t;
 
@@ -132,6 +143,19 @@ sdbus_status_t sdbus_freeze(sdbus_t* bus);
  */
 sdbus_status_t sdbus_set_commit_hook(sdbus_t* bus,
                                      sdbus_commit_hook_fn fn, void* udata);
+
+/**
+ * @brief 配置池尽处理器（仅 BUILD 态）；fn 为 NULL 时不等待。
+ * @note  udata 原样传给处理器，须至少存活到 bus 销毁。处理器可等待
+ *        或退避，再返回 RETRY；由外层 commit 重试。不得重入同一 bus
+ *        的写入、提交或生命周期 API。建议设置截止时间，并在重试前
+ *        给读者运行机会；库不设置超时，也不代替处理器休眠。
+ * @retval SDBUS_OK         配置成功
+ * @retval SDBUS_E_INVAL    bus 无效
+ * @retval SDBUS_E_NOTBUILD bus 不处于 BUILD 态
+ */
+sdbus_status_t sdbus_set_busy_handler(sdbus_t* bus,
+                                      sdbus_busy_handler_fn fn, void* udata);
 
 /**
  * @brief  RUN→DEAD：原子关闭实例；布局与池保留到 destroy。
@@ -346,9 +370,12 @@ sdbus_status_t sdbus_replace_packed(sdbus_t* bus, sdbus_domain_t dom,
 /**
  * @brief  提交：staging → 原子发布完整快照（seq 递增，读者可见边界）。
  * @retval SDBUS_OK       发布成功
- * @retval SDBUS_E_BUSY   池尽（在飞读者挤兑；零副作用，自助重试）
- * @retval SDBUS_E_NOTRUN 构建态（未 freeze）
- * @note   仅宿主线程；E_BUSY 属正常流控，重试不丢数据。
+ * @retval SDBUS_E_BUSY   池尽，未配置处理器或处理器返回 STOP
+ * @retval SDBUS_E_NOTRUN 非 RUN 态
+ * @retval SDBUS_E_INVAL  bus 无效或回调返回非法动作
+ * @note   仅宿主线程。未配置处理器时只扫描一次；配置后本次调用
+ *         可同步等待并重试，成功才发布。E_BUSY 时 staging 原样保留。
+ *         按 sdbus_config_t.pool_n 规则配池可从结构上排除 E_BUSY。
  */
 sdbus_status_t sdbus_commit(sdbus_t* bus);
 
