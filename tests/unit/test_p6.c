@@ -121,11 +121,14 @@ int main(void)
         sdbus_point_desc_t plong = { ln, SDBUS_T_U16 };
         sdbus_point_desc_t pnull = { NULL, SDBUS_T_U16 };
         sdbus_point_desc_t pbad  = { "bad", (sdbus_type_t)0xF0 };
-        sdbus_domain_t dg = reg_dom(gb, "g1", &pgood, 1);
+        sdbus_domain_t dg = sdbus_register_domain(
+            gb, &(sdbus_domain_desc_t){ .name = "g1" });
         CHECK(dg, "B dom");
         CHECK(sdbus_register_points(gb, dg, &plong, 1) == SDBUS_E_INVAL, "B pn long");
         CHECK(sdbus_register_points(gb, dg, &pnull, 1) == SDBUS_E_INVAL, "B pn null");
         CHECK(sdbus_register_points(gb, dg, &pbad, 1) == SDBUS_E_INVAL, "B type bad");
+        CHECK(sdbus_register_points(gb, dg, &pgood, 1) == SDBUS_OK,
+              "B valid points after rejected registrations");
         sdbus_destroy(gb);
     }
 
@@ -459,6 +462,19 @@ int main(void)
         void* q2 = sdbus_plat_alloc(8, 4);
         CHECK(q2, "I align small");
         sdbus_plat_free(q2);
+    }
+
+    /* 池大小计算在元数据规模溢出时必须拒绝，且不分配部分池。 */
+    {
+        sdbus_t* overflow_bus = mk_bus(3, SDBUS_TS_US);
+        CHECK(overflow_bus, "I overflow create");
+        overflow_bus->n_domains = 1;
+        overflow_bus->data_size = SIZE_MAX;
+        CHECK(sdbus_pool_init(overflow_bus) == SDBUS_E_INVAL,
+              "I pool size overflow rejected");
+        overflow_bus->n_domains = 0;
+        overflow_bus->data_size = 0;
+        sdbus_destroy(overflow_bus);
     }
 
     /* ================= J. 审计回归（溢出/重装/批量快照） ================= */

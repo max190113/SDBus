@@ -106,6 +106,8 @@ static void t_update_basic(sdbus_t* b, sdbus_domain_t A, sdbus_domain_t B2)
           "interest 取值非 0/1");
     CHECK(sdbus_sub_init(b, &s, NULL, SDBUS_SUB_PERIODIC, 0)
               == SDBUS_E_INVAL, "periodic N=0");
+    CHECK(sdbus_sub_init(b, &s, NULL, (sdbus_sub_mode_t)99, 1)
+              == SDBUS_E_INVAL, "invalid subscription mode");
     CHECK(sdbus_sub_init(b, &s, interest_ab, SDBUS_SUB_UPDATES, 0)
               == SDBUS_OK, "re-init");
 

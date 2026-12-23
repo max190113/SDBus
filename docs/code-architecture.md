@@ -238,7 +238,7 @@ Day 2 建立"生命周期直觉"（§7-§8 对应）：
 | freeze_static==动态 golden | `unit/test_p4.c` T19 |
 | 状态机/伪 handle | `unit/test_p0.c` |
 | 观测竞争回归 | `concurrency/test_stats_race.c` |
-| 全部错误/边界守卫 | `unit/test_p6.c`（当前总行覆盖 797/825=96% 的主要贡献者） |
+| 全部错误/边界守卫 | `unit/test_p6.c`（当前总行覆盖 817/825=99% 的主要贡献者） |
 
 ## 11. 构建与验证入口
 
@@ -249,7 +249,7 @@ cd build && ctest                                 # 全部测试目标
 # 覆盖率（必须 setarch：WSL2 高熵 ASLR 会让 ASan shadow memory 失败）
 cmake -S . -B build-cov -DCMAKE_C_FLAGS="--coverage -g -O0"
 setarch $(uname -m) -R ctest --test-dir build-cov
-python3 scripts/covagg.py                        # 行覆盖汇总（当前 797/825 = 96%）
+python3 scripts/covagg.py                        # 行覆盖汇总（当前 817/825 = 99%）
 bash scripts/run_tsan.sh                          # TSan（clang，独立 flag）
 cmake -S . -B build-cm3 -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-cortex-m3.cmake   # 裸机矩阵
 ```
